@@ -30,8 +30,10 @@ import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Height
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.Terrain
 import androidx.compose.material.icons.filled.WbSunny
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -45,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -120,21 +123,25 @@ fun SmartScannerScreen(
     var solvingProgress by remember { mutableStateOf<Pair<Float, String>?>(null) }
     var errorBanner by remember { mutableStateOf<String?>(null) }
 
-    // Optional manual optical-inclinometer peak height for large >4.5 m stockpiles
+    // Optional per-scan tape scale factor (calibrated from known distance between V1 and V2)
+    var showTapeScaleDialog by remember { mutableStateOf(false) }
+    var perScanTapeScale by remember { mutableFloatStateOf(1.0f) }
+
+    // Optional manual / optical-inclinometer peak height for large >4.5 m or smooth textureless stockpiles
     var showInclinometerBar by remember { mutableStateOf(false) }
     var manualPeakHeightM by remember { mutableFloatStateOf(0f) }
+    var manualPeakDirectText by remember { mutableStateOf("") }
     var inclPitchDeg by remember { mutableFloatStateOf(0f) }
     var inclBaseDeg by remember { mutableStateOf<Float?>(null) }
     var inclDistText by remember { mutableStateOf("10.0") }
 
     val renderer = remember {
-        ArCoreStockpileRenderer(context) { hud ->
+        ArCoreStockpileRenderer(context, bunkerFrontMode = false) { hud ->
             telemetry = hud
         }
     }
     var glSurfaceView by remember { mutableStateOf<GLSurfaceView?>(null) }
 
-    // Start/stop inclinometer only when large-pile inclinometer sheet is expanded
     DisposableEffect(showInclinometerBar) {
         val sensor = if (showInclinometerBar) {
             InclinometerSensor(context).also { it.start { deg -> inclPitchDeg = deg } }
@@ -144,7 +151,6 @@ fun SmartScannerScreen(
         onDispose { sensor?.stop() }
     }
 
-    // Lifecycle sync for ARCore + GLSurfaceView
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -168,16 +174,14 @@ fun SmartScannerScreen(
         }
     }
 
-    // Enable automatic background depth/keyframe harvesting once first perimeter point is placed
     LaunchedEffect(telemetry.perimeterCount) {
         renderer.autoCaptureActive = telemetry.perimeterCount >= 1
     }
 
-    // Glove-friendly physical Volume +/- trigger captures perimeter vertex!
     LaunchedEffect(volumeKeyTriggerTick) {
         if (volumeKeyTriggerTick > 0 && solvingProgress == null) {
             if (renderer.addPerimeterPointAtCenter()) {
-                vibrateShort(context)
+                vibrateShortScan(context)
             }
         }
     }
@@ -201,7 +205,7 @@ fun SmartScannerScreen(
                     activeTool = diag.recommendedTool
                     suggestedMaterial = diag.suggestedMaterialName
                     analyzingScene = false
-                    vibrateShort(context)
+                    vibrateShortScan(context)
                 }
             }
         }
@@ -210,16 +214,15 @@ fun SmartScannerScreen(
     fun solveAndOpenReview() {
         if (solvingProgress != null) return
         val bundle = renderer.harvestCaptureBundle()
-        if (bundle.perimeterXyz.size < 9) {
+        if (bundle.perimeterTopoXyz.size < 9) {
             errorBanner = "Marcá al menos 3 vértices del perímetro del acopio antes de calcular."
             return
         }
         errorBanner = null
-        solvingProgress = 0.05f to "Preparando nubes 3D..."
+        solvingProgress = 0.05f to "Preparando nubes 3D topográficas..."
         scope.launch(Dispatchers.Default) {
-            // 1. Run Depth-Anything-V2-Small RANSAC metric reconstruction on captured multi-view keyframes
-            val depthV2Points = if (bundle.keyframes.isNotEmpty() && visionEngine.isDepthV2Available) {
-                visionEngine.reconstructMetricCloudFromKeyframes(bundle.keyframes) { frac ->
+            val depthV2TopoPoints = if (bundle.keyframes.isNotEmpty() && visionEngine.isDepthV2Available) {
+                visionEngine.reconstructMetricTopoCloudFromKeyframes(bundle.keyframes) { frac ->
                     solvingProgress = (0.10f + frac * 0.65f) to
                         "IA Depth-Anything-V2 (${bundle.keyframes.size} vistas): ${(frac * 100).toInt()}%"
                 }
@@ -227,21 +230,25 @@ fun SmartScannerScreen(
                 FloatArray(0)
             }
 
-            // 2. Merge native ARCore (S25 Raw Depth + Sparse + Manual Crests) with Depth-Anything-V2 points
             solvingProgress = 0.80f to "Triangulando TIN Delaunay C++20 + Cierre Bowditch..."
-            val mergedSurface = FloatArray(bundle.surfaceXyzw.size + depthV2Points.size)
-            bundle.surfaceXyzw.copyInto(mergedSurface, 0)
-            depthV2Points.copyInto(mergedSurface, bundle.surfaceXyzw.size)
+            val mergedTopoSurface = FloatArray(bundle.surfaceTopoXyzw.size + depthV2TopoPoints.size)
+            bundle.surfaceTopoXyzw.copyInto(mergedTopoSurface, 0)
+            depthV2TopoPoints.copyInto(mergedTopoSurface, bundle.surfaceTopoXyzw.size)
 
             val mat = materials.firstOrNull { it.name.equals(suggestedMaterial, ignoreCase = true) }
                 ?: materials.firstOrNull()
             val reposeDeg = mat?.reposeAngleDeg ?: 36f
+            val combinedScale = if (perScanTapeScale != 1.0f) {
+                perScanTapeScale
+            } else {
+                deviceScaleCalibration
+            }
 
             val solve = NativeGeometryBridge.solveFreeStockpileTin(
-                perimeterXyz = bundle.perimeterXyz,
-                surfaceXyzw = mergedSurface,
+                perimeterXyz = bundle.perimeterTopoXyz,
+                surfaceXyzw = mergedTopoSurface,
                 lastIsClosingShot = bundle.loopClosed,
-                metricScaleFactor = deviceScaleCalibration,
+                metricScaleFactor = combinedScale,
                 reposeAngleDeg = reposeDeg,
                 manualPeakHeightM = manualPeakHeightM,
             )
@@ -249,9 +256,13 @@ fun SmartScannerScreen(
             withContext(Dispatchers.Main) {
                 solvingProgress = null
                 if (!solve.valid || solve.baseAreaM2 < 0.05f) {
-                    errorBanner = "No se pudo cerrar el polígono 3D. Verificá que los vértices rodeen el acopio sin cruzarse."
+                    errorBanner = "No se pudo cerrar el polígono 3D. Verificá que los vértices rodeen la base del acopio."
+                } else if (solve.maxHeightM < 0.05f) {
+                    // Base polygon is valid, but zero interior 3D height samples were captured -> guide user without losing perimeter!
+                    showInclinometerBar = true
+                    errorBanner = "Base medida (${"%.1f".format(solve.baseAreaM2)} m²), pero faltan puntos de altura sobre el lomo. Apuntá a la cima y tocá 'Cima', o fijá la altura H abajo."
                 } else {
-                    vibrateShort(context)
+                    vibrateShortScan(context)
                     onScanSolved(
                         PendingReviewMeasurement(
                             solve = solve,
@@ -271,7 +282,6 @@ fun SmartScannerScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Live OpenGL ES + ARCore camera & 3D overlay surface
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -313,7 +323,7 @@ fun SmartScannerScreen(
             }
         }
 
-        // Top HUD bar: Hardware profile + live counters + Solar contrast toggle
+        // Top HUD bar
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -347,6 +357,15 @@ fun SmartScannerScreen(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                         )
+                        if (perScanTapeScale != 1.0f) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "· Cinta ${"%.3f".format(perScanTapeScale)}×",
+                                color = AcopioColors.TechCyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
                     }
                     Text(
                         text = "Vértices: ${telemetry.perimeterCount} · Perím: ${"%.1f".format(telemetry.perimeterLengthM)} m · Pts 3D: ${telemetry.surfacePointCount} · Vistas: ${telemetry.keyframeCount}",
@@ -363,7 +382,6 @@ fun SmartScannerScreen(
                 }
             }
 
-            // Guidance banner
             Text(
                 text = errorBanner ?: telemetry.trackingHint,
                 color = if (errorBanner != null) Color(0xFFFFD6D6) else Color.White,
@@ -378,7 +396,7 @@ fun SmartScannerScreen(
                     .padding(horizontal = 12.dp, vertical = 7.dp),
             )
 
-            // Diagnosis Card after 3-second AI Pre-Scan
+            // Diagnosis Card after AI Pre-Scan
             diagnosis?.let { diag ->
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0xEE111B2E)),
@@ -440,7 +458,7 @@ fun SmartScannerScreen(
                 }
             }
 
-            // Optional Hybrid Inclinometer Height Panel for tall >4.5 m stockpiles
+            // Hybrid Optical Inclinometer & Direct Peak Height Panel
             if (showInclinometerBar) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0xEE131C2B)),
@@ -457,13 +475,13 @@ fun SmartScannerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                "Altura Cima (Inclinómetro): ${"%.1f".format(inclPitchDeg)}°",
+                                "Inclinómetro: ${"%.1f".format(inclPitchDeg)}°",
                                 color = AcopioColors.TechCyan,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
                             )
                             Text(
-                                if (manualPeakHeightM > 0f) "H fija: ${"%.2f".format(manualPeakHeightM)} m" else "Sin fijar",
+                                if (manualPeakHeightM > 0f) "H cima: ${"%.2f".format(manualPeakHeightM)} m" else "Sin fijar",
                                 color = AcopioColors.SolarAmber,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
@@ -478,7 +496,7 @@ fun SmartScannerScreen(
                                 onValueChange = { inclDistText = it },
                                 label = { Text("Dist (m)", fontSize = 10.sp) },
                                 singleLine = true,
-                                modifier = Modifier.width(84.dp),
+                                modifier = Modifier.width(82.dp),
                             )
                             OutlinedButton(
                                 onClick = { inclBaseDeg = inclPitchDeg },
@@ -495,11 +513,37 @@ fun SmartScannerScreen(
                                     val d = inclDistText.replace(',', '.').toFloatOrNull() ?: 10f
                                     val b = inclBaseDeg ?: -8f
                                     manualPeakHeightM = NativeGeometryBridge.computeInclinometerHeight(d, b, inclPitchDeg)
-                                    vibrateShort(context)
+                                    manualPeakDirectText = "%.2f".format(manualPeakHeightM)
+                                    vibrateShortScan(context)
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Text("2. Cima", fontSize = 11.sp)
+                            }
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = manualPeakDirectText,
+                                onValueChange = {
+                                    manualPeakDirectText = it
+                                    it.replace(',', '.').toFloatOrNull()?.let { h ->
+                                        if (h >= 0f) manualPeakHeightM = h
+                                    }
+                                },
+                                label = { Text("O ingresar H cima manual (m)", fontSize = 10.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (manualPeakHeightM > 0f) {
+                                TextButton(onClick = {
+                                    manualPeakHeightM = 0f
+                                    manualPeakDirectText = ""
+                                }) {
+                                    Text("Limpiar", color = Color.White, fontSize = 11.sp)
+                                }
                             }
                         }
                     }
@@ -516,10 +560,10 @@ fun SmartScannerScreen(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Secondary quick-tools row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (telemetry.perimeterCount == 0) {
                     Button(
@@ -543,13 +587,13 @@ fun SmartScannerScreen(
                     FilterChip(
                         selected = false,
                         onClick = { renderer.undoLastPerimeterPoint() },
-                        label = { Text("Deshacer", fontSize = 11.sp, color = Color.White) },
+                        label = { Text("Atrás", fontSize = 11.sp, color = Color.White) },
                         leadingIcon = { Icon(Icons.AutoMirrored.Filled.Undo, null, Modifier.size(15.dp), tint = Color.White) },
                     )
                     FilterChip(
                         selected = telemetry.crestCount > 0,
                         onClick = {
-                            if (renderer.addCrestPointAtCenter()) vibrateShort(context)
+                            if (renderer.addCrestPointAtCenter()) vibrateShortScan(context)
                         },
                         label = { Text("Cima (${telemetry.crestCount})", fontSize = 11.sp, color = Color.White) },
                         leadingIcon = { Icon(Icons.Default.Terrain, null, Modifier.size(15.dp), tint = AcopioColors.TechCyan) },
@@ -557,11 +601,20 @@ fun SmartScannerScreen(
                     FilterChip(
                         selected = telemetry.isLoopClosed,
                         onClick = {
-                            if (renderer.closeLoopNow()) vibrateShort(context)
+                            if (renderer.closeLoopNow()) vibrateShortScan(context)
                         },
                         label = { Text(if (telemetry.isLoopClosed) "Cerrado" else "Cerrar", fontSize = 11.sp, color = Color.White) },
                         leadingIcon = { Icon(Icons.Default.CheckCircle, null, Modifier.size(15.dp), tint = AcopioColors.SignalEmerald) },
                     )
+                    if (telemetry.perimeterCount >= 2 && telemetry.firstSegmentLengthM > 0.15f) {
+                        IconButton(onClick = { showTapeScaleDialog = true }) {
+                            Icon(
+                                Icons.Default.Straighten,
+                                contentDescription = "Calibrar Escala V1-V2 con Cinta",
+                                tint = if (perScanTapeScale != 1.0f) AcopioColors.TechCyan else Color.White,
+                            )
+                        }
+                    }
                     Spacer(Modifier.weight(1f))
                     IconButton(onClick = { showInclinometerBar = !showInclinometerBar }) {
                         Icon(
@@ -573,6 +626,8 @@ fun SmartScannerScreen(
                     IconButton(onClick = {
                         renderer.clearScan()
                         manualPeakHeightM = 0f
+                        manualPeakDirectText = ""
+                        perScanTapeScale = 1.0f
                         errorBanner = null
                     }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Reiniciar", tint = Color.White)
@@ -580,7 +635,6 @@ fun SmartScannerScreen(
                 }
             }
 
-            // Giant glove-friendly primary trigger + Solve button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -588,7 +642,7 @@ fun SmartScannerScreen(
                 Button(
                     onClick = {
                         if (renderer.addPerimeterPointAtCenter()) {
-                            vibrateShort(context)
+                            vibrateShortScan(context)
                             errorBanner = null
                         } else {
                             errorBanner = "Apuntá al suelo o borde del acopio hasta que la mira quede verde."
@@ -628,7 +682,6 @@ fun SmartScannerScreen(
             }
         }
 
-        // Modal solving progress overlay
         solvingProgress?.let { (pct, label) ->
             Box(
                 modifier = Modifier
@@ -658,6 +711,68 @@ fun SmartScannerScreen(
             }
         }
     }
+
+    if (showTapeScaleDialog) {
+        TapeSegmentScaleDialog(
+            measuredV1V2M = telemetry.firstSegmentLengthM,
+            onDismiss = { showTapeScaleDialog = false },
+            onApplyRealDistance = { realM ->
+                if (telemetry.firstSegmentLengthM > 0.1f && realM > 0.1f) {
+                    perScanTapeScale = (realM / telemetry.firstSegmentLengthM).coerceIn(0.65f, 1.50f)
+                }
+                showTapeScaleDialog = false
+            },
+            onReset = {
+                perScanTapeScale = 1.0f
+                showTapeScaleDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun TapeSegmentScaleDialog(
+    measuredV1V2M: Float,
+    onDismiss: () -> Unit,
+    onApplyRealDistance: (Float) -> Unit,
+    onReset: () -> Unit,
+) {
+    var realDistText by remember(measuredV1V2M) { mutableStateOf("%.2f".format(measuredV1V2M)) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Calibrar Escala con Cinta (V1–V2)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Distancia AR medida entre el Vértice 1 y el Vértice 2: ${"%.2f".format(measuredV1V2M)} m. " +
+                        "Ingresá la medida real con cinta o referencia conocida para calibrar este escaneo:",
+                    fontSize = 13.sp,
+                )
+                OutlinedTextField(
+                    value = realDistText,
+                    onValueChange = { realDistText = it },
+                    label = { Text("Distancia real V1–V2 (m)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val v = realDistText.replace(',', '.').toFloatOrNull() ?: measuredV1V2M
+                onApplyRealDistance(v)
+            }) {
+                Text("Aplicar")
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onReset) { Text("1.0×") }
+                TextButton(onClick = onDismiss) { Text("Cancelar") }
+            }
+        }
+    )
 }
 
 @Composable
@@ -695,7 +810,7 @@ private fun ArUnavailableFallbackView(
 }
 
 @Suppress("DEPRECATION")
-private fun vibrateShort(context: Context) {
+internal fun vibrateShortScan(context: Context) {
     runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager

@@ -13,10 +13,11 @@ VolumeSolveResult BunkerCellSolver::SolveFromRapidProfile(
     const BunkerRapidProfile& profile) {
     const double w = std::max(0.5, def.width_m);
     const double d = std::max(0.5, def.depth_m);
-    const double h_max_cap = std::max(0.5, def.wall_height_m * 1.45);
+    const double h_max_cap = std::max(0.5, def.wall_height_m * 1.55);
+    const double max_spill_d = d + 2.0;  // Allow realistic front toe spillover outside box opening
 
     auto clamp_h = [&](double h) noexcept -> double { return std::clamp(h, 0.0, h_max_cap); };
-    auto clamp_toe = [&](double t) noexcept -> double { return std::clamp(t, 0.15, d); };
+    auto clamp_toe = [&](double t) noexcept -> double { return std::clamp(t, 0.15, max_spill_d); };
 
     // Local coordinates: y = 0 at back wall, y = toe_m toward front opening
     const double toe_l = clamp_toe(profile.toe_from_back_left_m);
@@ -30,44 +31,50 @@ VolumeSolveResult BunkerCellSolver::SolveFromRapidProfile(
     const double mc = clamp_h(profile.mid_center_h_m);
     const double mr = clamp_h(profile.mid_right_h_m);
 
-    // For 1-wall (open sides), side edges taper naturally to 0 unless retained by walls
-    const double side_l_scale = (def.wall_count >= 2) ? 1.0 : 0.35;
-    const double side_r_scale = (def.wall_count >= 3) ? 1.0 : 0.35;
+    const bool has_left_wall = (def.wall_count >= 2);
+    const bool has_right_wall = (def.wall_count >= 3);
 
-    // Build closed CCW polygon of the occupied footprint inside the bunker
-    // (0,0) -> (w,0) [back wall] -> (w, toe_r) -> (w/2, toe_c) -> (0, toe_l) [front toe]
+    // Side edges only hold non-zero vertical elevation where a physical retaining wall exists (y <= d)
+    const double mid_y_l = 0.5 * toe_l;
+    const double mid_y_r = 0.5 * toe_r;
+    const double wall_factor_mid_l = (!has_left_wall) ? 0.0 : ((mid_y_l <= d) ? 1.0 : std::max(0.0, 1.0 - (mid_y_l - d)));
+    const double wall_factor_mid_r = (!has_right_wall) ? 0.0 : ((mid_y_r <= d) ? 1.0 : std::max(0.0, 1.0 - (mid_y_r - d)));
+
+    const double bl_edge = has_left_wall ? bl : 0.0;
+    const double br_edge = has_right_wall ? br : 0.0;
+    const double ml_edge = ml * wall_factor_mid_l;
+    const double mr_edge = mr * wall_factor_mid_r;
+
+    // Build closed CCW polygon of the occupied footprint inside/front of the bunker
     std::vector<Vec2> poly{
         Vec2{0.0, 0.0},
         Vec2{0.5 * w, 0.0},
         Vec2{w, 0.0},
-        Vec2{w, 0.5 * toe_r},
+        Vec2{w, mid_y_r},
         Vec2{w, toe_r},
         Vec2{0.5 * w, toe_c},
         Vec2{0.0, toe_l},
-        Vec2{0.0, 0.5 * toe_l},
+        Vec2{0.0, mid_y_l},
     };
 
     std::vector<Vec3> boundary_xy_h{
-        Vec3{0.0, 0.0, bl * side_l_scale},
+        Vec3{0.0, 0.0, bl_edge},
         Vec3{0.5 * w, 0.0, bc},
-        Vec3{w, 0.0, br * side_r_scale},
-        Vec3{w, 0.5 * toe_r, mr * side_r_scale},
+        Vec3{w, 0.0, br_edge},
+        Vec3{w, mid_y_r, mr_edge},
         Vec3{w, toe_r, 0.0},
         Vec3{0.5 * w, toe_c, 0.0},
         Vec3{0.0, toe_l, 0.0},
-        Vec3{0.0, 0.5 * toe_l, ml * side_l_scale},
+        Vec3{0.0, mid_y_l, ml_edge},
     };
 
     // Exact piecewise-bilinear interior control points across back (0.0) -> mid (0.5) -> front toe (1.0)
-    const double bl_eff = bl * side_l_scale;
-    const double br_eff = br * side_r_scale;
-    const double ml_eff = ml * side_l_scale;
-    const double mr_eff = mr * side_r_scale;
-
-    const double b_q1 = 0.5 * (bl_eff + bc);
-    const double b_q3 = 0.5 * (br_eff + bc);
-    const double m_q1 = 0.5 * (ml_eff + mc);
-    const double m_q3 = 0.5 * (mr_eff + mc);
+    // Note: interior quarter-columns use the user's measured profile heights (bl/ml, br/mr) even when
+    // an outer side has no wall (where the outer boundary tapers down to 0 on the floor).
+    const double b_q1 = 0.5 * ((has_left_wall ? bl : 0.5 * bl) + bc);
+    const double b_q3 = 0.5 * ((has_right_wall ? br : 0.5 * br) + bc);
+    const double m_q1 = 0.5 * ((has_left_wall ? ml : 0.6 * ml) + mc);
+    const double m_q3 = 0.5 * ((has_right_wall ? mr : 0.6 * mr) + mc);
     const double toe_q1 = 0.5 * (toe_l + toe_c);
     const double toe_q3 = 0.5 * (toe_r + toe_c);
 
@@ -94,7 +101,6 @@ VolumeSolveResult BunkerCellSolver::SolveFromRapidProfile(
     auto res = TinDelaunaySolver::SolveTriangulatedSurface(
         poly, boundary_xy_h, interior, flat_floor, 0.0, perim, def.repose_angle_deg);
 
-    // Rapid profile has structured coverage -> refine honest uncertainty to ~4.5%
     if (res.valid) {
         res.coverage_pct = 88.0;
         res.uncertainty_pct = 4.5;
@@ -109,65 +115,56 @@ VolumeSolveResult BunkerCellSolver::SolveFromLocalPointCloud(
     const std::vector<WeightedPoint3D>& local_points) {
     const double w = std::max(0.5, def.width_m);
     const double d = std::max(0.5, def.depth_m);
-    const double h_cap = std::max(0.5, def.wall_height_m * 1.45);
+    const double max_y_domain = d + 1.5;  // Allow front spillover beyond opening
+    const double h_cap = std::max(0.5, def.wall_height_m * 1.55);
 
-    // Clip scanned points cleanly to interior of bunker footprint [0..w] x [0..d]
     const int nx = 14;
-    const int ny = 14;
+    const int ny = 16;
     const double cell_x = w / nx;
-    const double cell_y = d / ny;
+    const double cell_y = max_y_domain / ny;
 
     std::unordered_map<int, std::vector<double>> bins;
-    double max_y_occupied = 0.2;
-    double back_wall_heights[15]{};
-    int back_wall_counts[15]{};
-    double left_wall_heights[15]{};
-    int left_wall_counts[15]{};
-    double right_wall_heights[15]{};
-    int right_wall_counts[15]{};
+    double max_y_occupied = 0.3;
 
     for (const auto& p : local_points) {
-        if (p.x < -0.05 || p.x > w + 0.05 || p.y < -0.05 || p.y > d + 0.05) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            continue;
+        }
+        if (p.x < -0.08 || p.x > w + 0.08 || p.y < -0.15 || p.y > max_y_domain) {
+            continue;
+        }
+        if (p.z < -0.15 || p.z > h_cap) {
             continue;
         }
         const double h = std::clamp(p.z, 0.0, h_cap);
         const double cx = std::clamp(p.x, 0.0, w);
-        const double cy = std::clamp(p.y, 0.0, d);
-        if (h > 0.08) {
+        const double cy = std::clamp(p.y, 0.0, max_y_domain);
+        if (h > 0.07) {
             max_y_occupied = std::max(max_y_occupied, cy);
         }
 
         const int ix = std::clamp(static_cast<int>(cx / cell_x), 0, nx - 1);
         const int iy = std::clamp(static_cast<int>(cy / cell_y), 0, ny - 1);
         bins[iy * nx + ix].push_back(h);
-
-        // Estimate retained heights along walls (y=0 back wall, x=0 left wall, x=w right wall)
-        if (cy < cell_y * 1.5) {
-            back_wall_heights[ix] += h;
-            ++back_wall_counts[ix];
-        }
-        if (cx < cell_x * 1.5) {
-            left_wall_heights[iy] += h;
-            ++left_wall_counts[iy];
-        }
-        if (cx > w - cell_x * 1.5) {
-            right_wall_heights[iy] += h;
-            ++right_wall_counts[iy];
-        }
     }
 
+    // Compute median grid cell heights (-1 if unobserved)
+    std::vector<double> grid_med(static_cast<std::size_t>(nx * ny), -1.0);
     std::vector<Vec3> interior;
     interior.reserve(bins.size());
+
     for (auto& kv : bins) {
         auto& hs = kv.second;
         if (hs.empty()) continue;
         std::sort(hs.begin(), hs.end());
         const double med_h = hs[hs.size() / 2];
+        grid_med[static_cast<std::size_t>(kv.first)] = med_h;
+
         const int ix = kv.first % nx;
         const int iy = kv.first / nx;
         const double px = (static_cast<double>(ix) + 0.5) * cell_x;
         const double py = (static_cast<double>(iy) + 0.5) * cell_y;
-        if (py < max_y_occupied - 0.05 && px > 0.05 && px < w - 0.05 && py > 0.05) {
+        if (py < max_y_occupied - 0.04 && px > 0.04 && px < w - 0.04 && py > 0.04) {
             interior.push_back(Vec3{px, py, med_h});
         }
     }
@@ -177,17 +174,47 @@ VolumeSolveResult BunkerCellSolver::SolveFromLocalPointCloud(
         return SolveFromRapidProfile(def, fallback);
     }
 
-    const double occ_d = std::clamp(max_y_occupied, 0.3, d);
-    // Construct rectangular bunker boundary with measured wall heights on retaining sides & 0 on open front
+    // Helper: extrapolate retained wall height even when back/side wall base is occluded by front crest
+    auto estimate_back_wall_h = [&](int col) -> double {
+        // Search nearest observed row from y=0 forward in this column (or adjacent columns)
+        for (int r = 0; r < ny; ++r) {
+            for (int dc : {0, -1, 1, -2, 2}) {
+                const int c = col + dc;
+                if (c >= 0 && c < nx) {
+                    const double v = grid_med[static_cast<std::size_t>(r * nx + c)];
+                    if (v >= 0.0) return v;
+                }
+            }
+        }
+        return 0.0;
+    };
+
+    auto estimate_side_wall_h = [&](int row, bool left_side, double y_m) -> double {
+        if (y_m > d + 0.05) return 0.0;  // Beyond physical side wall end
+        for (int step = 0; step < nx / 2; ++step) {
+            const int c = left_side ? step : (nx - 1 - step);
+            for (int dr : {0, -1, 1}) {
+                const int r = row + dr;
+                if (r >= 0 && r < ny) {
+                    const double v = grid_med[static_cast<std::size_t>(r * nx + c)];
+                    if (v >= 0.0) return v;
+                }
+            }
+        }
+        return 0.0;
+    };
+
+    const double occ_d = std::clamp(max_y_occupied + 0.5 * cell_y, 0.4, max_y_domain);
     std::vector<Vec2> poly;
     std::vector<Vec3> boundary_xy_h;
 
-    const int segs = 6;
+    const int segs = 8;
     // Back wall (y = 0, x: 0 -> w)
     for (int i = 0; i < segs; ++i) {
         const double x = (static_cast<double>(i) / segs) * w;
         const int bx = std::clamp(static_cast<int>(x / cell_x), 0, nx - 1);
-        const double bh = (back_wall_counts[bx] > 0) ? (back_wall_heights[bx] / back_wall_counts[bx]) : 0.0;
+        double bh = estimate_back_wall_h(bx);
+        if (i == 0 && def.wall_count < 2) bh = 0.0;
         poly.push_back(Vec2{x, 0.0});
         boundary_xy_h.push_back(Vec3{x, 0.0, bh});
     }
@@ -195,13 +222,11 @@ VolumeSolveResult BunkerCellSolver::SolveFromLocalPointCloud(
     for (int i = 0; i < segs; ++i) {
         const double y = (static_cast<double>(i) / segs) * occ_d;
         const int by = std::clamp(static_cast<int>(y / cell_y), 0, ny - 1);
-        const double rh = (def.wall_count >= 3 && right_wall_counts[by] > 0)
-                              ? (right_wall_heights[by] / right_wall_counts[by])
-                              : 0.0;
+        const double rh = (def.wall_count >= 3) ? estimate_side_wall_h(by, false, y) : 0.0;
         poly.push_back(Vec2{w, y});
         boundary_xy_h.push_back(Vec3{w, y, rh});
     }
-    // Front opening toe (y = occ_d, x: w -> 0) -> height 0
+    // Front opening toe (y = occ_d, x: w -> 0) -> height 0 on floor
     for (int i = 0; i < segs; ++i) {
         const double x = w * (1.0 - static_cast<double>(i) / segs);
         poly.push_back(Vec2{x, occ_d});
@@ -211,9 +236,7 @@ VolumeSolveResult BunkerCellSolver::SolveFromLocalPointCloud(
     for (int i = 0; i < segs; ++i) {
         const double y = occ_d * (1.0 - static_cast<double>(i) / segs);
         const int by = std::clamp(static_cast<int>(y / cell_y), 0, ny - 1);
-        const double lh = (def.wall_count >= 2 && left_wall_counts[by] > 0)
-                              ? (left_wall_heights[by] / left_wall_counts[by])
-                              : 0.0;
+        const double lh = (def.wall_count >= 2) ? estimate_side_wall_h(by, true, y) : 0.0;
         poly.push_back(Vec2{0.0, y});
         boundary_xy_h.push_back(Vec3{0.0, y, lh});
     }

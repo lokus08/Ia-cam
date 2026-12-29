@@ -145,6 +145,7 @@ data class StockpileMeasurementRecord(
     val materialName: String,
     val densityTnPerM3: Float,
     val moistureCorrectionFactor: Float = 1.0f,
+    val bulkingFactor: Float = 1.0f,
     val volumeM3: Float,
     val volumeMinM3: Float,
     val volumeMaxM3: Float,
@@ -159,10 +160,23 @@ data class StockpileMeasurementRecord(
     val latitude: Double? = null,
     val longitude: Double? = null,
     val photoPath: String? = null,
+    val heatmapPath: String? = null,
     val notes: String = "",
     val deviceSummary: String = "",
     val previousVolumeM3: Float? = null,
 ) {
+    /** Equivalent compacted / bank volume (`V_suelto / esponjamiento`). */
+    val bankVolumeM3: Float
+        get() = volumeM3 / bulkingFactor.coerceAtLeast(0.5f)
+
+    /** Equivalent 8 m³ dump trucks (`camiones volcadores 8 m³`). */
+    val trucks8m3: Float
+        get() = volumeM3 / 8.0f
+
+    /** Equivalent 22 m³ semi-trailer tippers (`bateas 22 m³`). */
+    val bateas22m3: Float
+        get() = volumeM3 / 22.0f
+
     val deltaVolumeM3: Float?
         get() = previousVolumeM3?.let { volumeM3 - it }
 

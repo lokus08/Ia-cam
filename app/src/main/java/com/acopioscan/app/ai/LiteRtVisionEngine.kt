@@ -4,11 +4,11 @@ import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.opengl.Matrix
+import com.acopioscan.app.ar.ArCoordinateTransform
 import com.acopioscan.app.bridge.NativeGeometryBridge
 import com.acopioscan.app.data.RecommendedToolUi
 import com.acopioscan.app.data.SavedBunkerBox
 import com.acopioscan.app.data.SceneDiagnosisUi
-import com.acopioscan.app.data.StockpileTypeUi
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -17,7 +17,6 @@ import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
 
 data class ArPreScanGeometryMetrics(
     val arVerticalPlanes: Int = 0,
@@ -28,14 +27,21 @@ data class ArPreScanGeometryMetrics(
     val estimatedHeightM: Float = 1.6f,
     val meanDistanceM: Float = 3.0f,
     val concavityRatio: Float = 0.05f,
+    val multiCrestCount: Int = 1,
 )
 
 /**
- * Captured ARCore camera keyframe in NATIVE SENSOR orientation so CameraIntrinsics (fx, fy, cx, cy)
- * align 1:1 with bitmap pixels during Depth-Anything-V2-Small metric RANSAC unprojection.
+ * Captured ARCore camera keyframe:
+ * - [uprightBitmap] is rotated upright (`sensorToUprightRotationDeg` CW) so both Depth-Anything-V2-Small
+ *   and DeepLabV3+ ADE20K see upright scenes (sky/ceiling at top, ground/pile at bottom, upright people).
+ * - [fx], [fy], [cx], [cy], [sensorWidth], [sensorHeight] are in raw unrotated sensor coordinates;
+ *   [ArCoordinateTransform.sensorNormToUpright] & [ArCoordinateTransform.uprightNormToSensor] map
+ *   bijectively between upright pixels and exact CameraIntrinsics rays.
+ * - [cameraToWorldMatrix16] and [sparseArWorldPointsXyz] are in ARCore World Y-up coordinates.
  */
 data class ArCapturedKeyframe(
-    val bitmap: Bitmap,
+    val uprightBitmap: Bitmap,
+    val sensorToUprightRotationDeg: Int,
     val cameraToWorldMatrix16: FloatArray,
     val fx: Float,
     val fy: Float,
@@ -43,7 +49,7 @@ data class ArCapturedKeyframe(
     val cy: Float,
     val sensorWidth: Int,
     val sensorHeight: Int,
-    val sparseWorldPointsXyz: FloatArray,
+    val sparseArWorldPointsXyz: FloatArray,
 )
 
 /**
@@ -114,12 +120,13 @@ class LiteRtVisionEngine(context: Context) {
     }
 
     /**
-     * Runs ADE20K 512x512 INT8 segmentation on a bitmap.
+     * Runs ADE20K 512x512 INT8 segmentation on an upright bitmap.
      * Exact verified model contract:
      *   Input 0:  INT8 [1, 512, 512, 3], scale=1/127.5, zero_point=-1 -> byte = (rgb - 128).toByte()
      *   Output 0: FLOAT32 [1, 512, 512] argmax class IDs 0..31
      */
     fun runAde20kSegmentation(bitmap: Bitmap): FloatArray? {
+        if (bitmap.isRecycled) return null
         val interp = ensureAdeLoaded() ?: return null
         val scaled = if (bitmap.width == ADE_SIZE && bitmap.height == ADE_SIZE) {
             bitmap
@@ -152,12 +159,13 @@ class LiteRtVisionEngine(context: Context) {
     }
 
     /**
-     * Runs Depth-Anything-V2-Small on a landscape camera frame.
+     * Runs Depth-Anything-V2-Small on an upright camera frame.
      * Exact verified model contract:
      *   Input 0:  FLOAT32 [1, 3, 518, 686] (NCHW RGB, ImageNet mean/std normalized)
      *   Output 0: FLOAT32 [1, 518, 686] relative inverse depth (larger = closer)
      */
     fun runDepthAnythingV2(bitmap: Bitmap): FloatArray? {
+        if (bitmap.isRecycled) return null
         val interp = ensureDepthLoaded() ?: return null
         val scaled = if (bitmap.width == DEPTH_W && bitmap.height == DEPTH_H) {
             bitmap
@@ -172,7 +180,6 @@ class LiteRtVisionEngine(context: Context) {
         val inputBuf = ByteBuffer.allocateDirect(3 * planeSize * 4).order(ByteOrder.nativeOrder())
         val fb = inputBuf.asFloatBuffer()
 
-        // NCHW layout: channel R, then G, then B
         val rPlane = FloatArray(planeSize)
         val gPlane = FloatArray(planeSize)
         val bPlane = FloatArray(planeSize)
@@ -199,8 +206,8 @@ class LiteRtVisionEngine(context: Context) {
     }
 
     /**
-     * 3-Second Smart Pre-Scan: fuses ADE20K segmentation + ARCore 3D geometry + CIELAB material
-     * classification to auto-identify the stockpile type, suggest material, and choose the best tool.
+     * 3-Second Smart Pre-Scan: fuses ADE20K segmentation + ARCore 3D PCA/concavity geometry +
+     * CIELAB material classification to auto-identify stockpile type, material, and optimal tool.
      */
     fun analyzePreScanFrame(
         uprightBitmap: Bitmap,
@@ -214,14 +221,13 @@ class LiteRtVisionEngine(context: Context) {
             Ade20kSceneStats(0f, 0f, 0f, 0f, 0.25f, 0.50f, 0f)
         }
 
-        // Material suggestion from center pile patch (downsampled to 128x128 for speed)
         val small = Bitmap.createScaledBitmap(uprightBitmap, 128, 128, true)
         val argb = IntArray(128 * 128)
         small.getPixels(argb, 0, 128, 0, 0, 128, 128)
         small.recycle()
         val matSuggestion = AggregateMaterialClassifier.classifyAggregatePatch(argb, 128, 128)
 
-        val features14 = floatArrayOf(
+        val features15 = floatArrayOf(
             stats.wallLeftRatio,
             stats.wallCenterRatio,
             stats.wallRightRatio,
@@ -236,8 +242,9 @@ class LiteRtVisionEngine(context: Context) {
             arMetrics.estimatedHeightM,
             arMetrics.meanDistanceM,
             arMetrics.concavityRatio,
+            arMetrics.multiCrestCount.toFloat(),
         )
-        val raw = NativeGeometryBridge.classifyScene(features14)
+        val raw = NativeGeometryBridge.classifyScene(features15)
 
         val matchedBox = if (raw.detectedWalls >= 1) {
             savedBoxes.firstOrNull { it.wallCount == raw.detectedWalls } ?: savedBoxes.firstOrNull()
@@ -250,7 +257,7 @@ class LiteRtVisionEngine(context: Context) {
                 RecommendedToolUi.BUNKER_CELL_SCAN -> {
                     append("Se detectaron ${raw.detectedWalls} muro(s) de contención")
                     if (raw.isIndoorShed) append(" bajo galpón/techo")
-                    append(". El modo Box/Celda calcula el volumen desde el frente abierto sin caminar detrás.")
+                    append(". El modo Box/Celda mide desde el frente abierto sin caminar detrás.")
                 }
                 RecommendedToolUi.LARGE_PILE_HYBRID -> {
                     append("Acopio de gran porte (~${"%.1f".format(arMetrics.estimatedHeightM)} m o distancia > 6 m). ")
@@ -260,8 +267,8 @@ class LiteRtVisionEngine(context: Context) {
                     append("Tracking AR inestable o no disponible. Se recomienda cálculo Geométrico + Inclinómetro.")
                 }
                 RecommendedToolUi.SMART_TIN_3D -> {
-                    append("Acopio libre a cielo abierto (${raw.stockpileType.shortLabel}). ")
-                    append("TIN Delaunay 3D + cierre Bowditch logra la mayor precisión.")
+                    append("Acopio libre (${raw.stockpileType.shortLabel}, ~${"%.1f".format(arMetrics.estimatedLengthM)}×${"%.1f".format(arMetrics.estimatedWidthM)} m). ")
+                    append("TIN Delaunay 3D + cierre Bowditch logra la máxima exactitud.")
                 }
             }
         }
@@ -285,19 +292,19 @@ class LiteRtVisionEngine(context: Context) {
     }
 
     /**
-     * Multi-view monocular dense 3D reconstruction using Depth-Anything-V2-Small calibrated
-     * metrically per keyframe via C++20 RANSAC against ARCore sparse 3D points, with ADE20K
-     * automatic masking of workers, trucks, and sky.
+     * Multi-view monocular dense 3D reconstruction using Depth-Anything-V2-Small on upright keyframes,
+     * calibrated metrically per keyframe via C++20 RANSAC against ARCore sparse 3D points, with ADE20K
+     * automatic masking of workers (13), trucks (21), and sky (3).
      *
-     * Returns packed world-space weighted points [x, y, z, w, ...].
+     * Returns packed **Topographic Z-up** weighted points `[topoX, topoY, topoZ_up, weight, ...]`.
      */
-    fun reconstructMetricCloudFromKeyframes(
+    fun reconstructMetricTopoCloudFromKeyframes(
         keyframes: List<ArCapturedKeyframe>,
         onProgress: (Float) -> Unit = {},
     ): FloatArray {
         if (keyframes.isEmpty() || ensureDepthLoaded() == null) return FloatArray(0)
 
-        val worldPoints = ArrayList<Float>(keyframes.size * 48 * 36 * 4)
+        val topoPoints = ArrayList<Float>(keyframes.size * 48 * 36 * 4)
         val invPose = FloatArray(16)
         val worldPt = FloatArray(4)
         val camPt = FloatArray(4)
@@ -306,17 +313,19 @@ class LiteRtVisionEngine(context: Context) {
         val total = keyframes.size.toFloat()
         keyframes.forEachIndexed { idx, kf ->
             onProgress(idx / total)
+            if (kf.uprightBitmap.isRecycled) return@forEachIndexed
             if (!Matrix.invertM(invPose, 0, kf.cameraToWorldMatrix16, 0)) return@forEachIndexed
 
-            val depthMap = runCatching { runDepthAnythingV2(kf.bitmap) }.getOrNull() ?: return@forEachIndexed
-            val segMask = runCatching { runAde20kSegmentation(kf.bitmap) }.getOrNull()
+            val depthMap = runCatching { runDepthAnythingV2(kf.uprightBitmap) }.getOrNull() ?: return@forEachIndexed
+            val segMask = runCatching { runAde20kSegmentation(kf.uprightBitmap) }.getOrNull()
 
-            // 1. Pair ARCore sparse 3D points with Depth-Anything-V2 relative inverse depth pixels
+            val sensorW = kf.sensorWidth.coerceAtLeast(1).toFloat()
+            val sensorH = kf.sensorHeight.coerceAtLeast(1).toFloat()
+
+            // 1. Pair ARCore sparse 3D points with upright Depth-Anything-V2 pixels
             val relList = ArrayList<Float>(256)
             val metList = ArrayList<Float>(256)
-            val sparse = kf.sparseWorldPointsXyz
-            val sx = DEPTH_W.toFloat() / kf.sensorWidth.coerceAtLeast(1)
-            val sy = DEPTH_H.toFloat() / kf.sensorHeight.coerceAtLeast(1)
+            val sparse = kf.sparseArWorldPointsXyz
 
             var p = 0
             while (p + 2 < sparse.size) {
@@ -327,12 +336,19 @@ class LiteRtVisionEngine(context: Context) {
                 Matrix.multiplyMV(camPt, 0, invPose, 0, worldPt, 0)
                 // ARCore camera convention: +X right, +Y up, -Z forward
                 val metricZ = -camPt[2]
-                if (metricZ in 0.45f..12.0f) {
+                if (metricZ in 0.40f..14.0f) {
                     val uSensor = kf.fx * (camPt[0] / metricZ) + kf.cx
                     val vSensor = kf.fy * (-camPt[1] / metricZ) + kf.cy
-                    val uDepth = (uSensor * sx).toInt()
-                    val vDepth = (vSensor * sy).toInt()
-                    if (uDepth in 4 until (DEPTH_W - 4) && vDepth in 4 until (DEPTH_H - 4)) {
+                    val uNorm = uSensor / sensorW
+                    val vNorm = vSensor / sensorH
+                    if (uNorm in 0.02f..0.98f && vNorm in 0.02f..0.98f) {
+                        val (uUp, vUp) = ArCoordinateTransform.sensorNormToUpright(
+                            uNorm,
+                            vNorm,
+                            kf.sensorToUprightRotationDeg
+                        )
+                        val uDepth = (uUp * DEPTH_W).toInt().coerceIn(0, DEPTH_W - 1)
+                        val vDepth = (vUp * DEPTH_H).toInt().coerceIn(0, DEPTH_H - 1)
                         val rel = depthMap[vDepth * DEPTH_W + uDepth]
                         if (rel.isFinite() && rel > 1e-4f) {
                             relList.add(rel)
@@ -343,14 +359,14 @@ class LiteRtVisionEngine(context: Context) {
                 p += 3
             }
 
-            if (relList.size < 6) return@forEachIndexed
+            if (relList.size < 5) return@forEachIndexed
             val fit = NativeGeometryBridge.alignMonocularDepthRansac(
                 relList.toFloatArray(),
                 metList.toFloatArray()
             )
             if (!fit.valid || fit.inlierCount < 4) return@forEachIndexed
 
-            // 2. Unproject a clean 48x36 metric grid ignoring workers (13), cars/trucks (21), and sky (3)
+            // 2. Unproject a 48x36 upright grid back through raw sensor CameraIntrinsics into Topographic Z-up
             val gridCols = 48
             val gridRows = 36
             val marginX = (DEPTH_W * 0.06f).toInt()
@@ -360,13 +376,15 @@ class LiteRtVisionEngine(context: Context) {
 
             for (gy in 0 until gridRows) {
                 val vd = marginY + (gy * spanH) / max(1, gridRows - 1)
-                val vSensor = vd / sy
-                val vSeg = ((vd.toFloat() / DEPTH_H) * ADE_SIZE).toInt().coerceIn(0, ADE_SIZE - 1)
+                val vUp = (vd + 0.5f) / DEPTH_H.toFloat()
+                val vSeg = (vUp * ADE_SIZE).toInt().coerceIn(0, ADE_SIZE - 1)
 
                 for (gx in 0 until gridCols) {
                     val ud = marginX + (gx * spanW) / max(1, gridCols - 1)
+                    val uUp = (ud + 0.5f) / DEPTH_W.toFloat()
+
                     if (segMask != null) {
-                        val uSeg = ((ud.toFloat() / DEPTH_W) * ADE_SIZE).toInt().coerceIn(0, ADE_SIZE - 1)
+                        val uSeg = (uUp * ADE_SIZE).toInt().coerceIn(0, ADE_SIZE - 1)
                         val cls = segMask[vSeg * ADE_SIZE + uSeg].toInt()
                         if (AggregateMaterialClassifier.isExcludedObstacleClass(cls)) continue
                     }
@@ -375,9 +393,16 @@ class LiteRtVisionEngine(context: Context) {
                     val invZ = fit.scaleA * rel + fit.shiftB
                     if (!invZ.isFinite() || invZ <= 0.08f) continue
                     val zMetric = 1f / invZ
-                    if (zMetric !in 0.45f..9.5f) continue
+                    if (zMetric !in 0.45f..10.5f) continue
 
-                    val uSensor = ud / sx
+                    val (uSensorNorm, vSensorNorm) = ArCoordinateTransform.uprightNormToSensor(
+                        uUp,
+                        vUp,
+                        kf.sensorToUprightRotationDeg
+                    )
+                    val uSensor = uSensorNorm * sensorW
+                    val vSensor = vSensorNorm * sensorH
+
                     camPt[0] = (uSensor - kf.cx) * zMetric / kf.fx
                     camPt[1] = -(vSensor - kf.cy) * zMetric / kf.fy
                     camPt[2] = -zMetric
@@ -385,18 +410,18 @@ class LiteRtVisionEngine(context: Context) {
 
                     Matrix.multiplyMV(outWorldPt, 0, kf.cameraToWorldMatrix16, 0, camPt, 0)
                     if (abs(outWorldPt[0]) < 200f && abs(outWorldPt[1]) < 200f && abs(outWorldPt[2]) < 200f) {
-                        // Inverse-square distance weight, slightly lower than native S25 Raw Depth
-                        val weight = (0.70f / max(0.5f, zMetric * zMetric)).coerceIn(0.02f, 2.0f)
-                        worldPoints.add(outWorldPt[0])
-                        worldPoints.add(outWorldPt[1])
-                        worldPoints.add(outWorldPt[2])
-                        worldPoints.add(weight)
+                        val topo = ArCoordinateTransform.arToTopo(outWorldPt[0], outWorldPt[1], outWorldPt[2])
+                        val weight = (0.72f / max(0.5f, zMetric * zMetric)).coerceIn(0.02f, 2.0f)
+                        topoPoints.add(topo.x)
+                        topoPoints.add(topo.y)
+                        topoPoints.add(topo.z)
+                        topoPoints.add(weight)
                     }
                 }
             }
         }
         onProgress(1f)
-        return worldPoints.toFloatArray()
+        return topoPoints.toFloatArray()
     }
 
     fun close() = synchronized(lock) {

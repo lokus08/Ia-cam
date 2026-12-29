@@ -1,6 +1,7 @@
 package com.acopioscan.app.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -67,7 +69,8 @@ fun HistoryAndSettingsScreen(
 ) {
     val context = LocalContext.current
     var tab by remember { mutableIntStateOf(0) } // 0 = Historial, 1 = Materiales, 2 = Calibración
-    var showAddMaterial by remember { mutableStateOf(false) }
+    var editingMaterial by remember { mutableStateOf<AggregateMaterial?>(null) }
+    var showMaterialDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -105,7 +108,14 @@ fun HistoryAndSettingsScreen(
                 )
                 1 -> MaterialsTabContent(
                     materials = materials,
-                    onAddClick = { showAddMaterial = true },
+                    onAddClick = {
+                        editingMaterial = null
+                        showMaterialDialog = true
+                    },
+                    onEditClick = { mat ->
+                        editingMaterial = mat
+                        showMaterialDialog = true
+                    },
                     onDeleteMaterial = onDeleteMaterial,
                 )
                 else -> CalibrationAndHardwareTab(
@@ -118,12 +128,13 @@ fun HistoryAndSettingsScreen(
         }
     }
 
-    if (showAddMaterial) {
-        AddMaterialDialog(
-            onDismiss = { showAddMaterial = false },
+    if (showMaterialDialog) {
+        EditOrAddMaterialDialog(
+            initial = editingMaterial,
+            onDismiss = { showMaterialDialog = false },
             onSave = {
                 onUpsertMaterial(it)
-                showAddMaterial = false
+                showMaterialDialog = false
             }
         )
     }
@@ -138,6 +149,7 @@ private fun HistoryTabContent(
 ) {
     val dateFmt = remember { SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()) }
     val totalM3 = records.sumOf { it.volumeM3.toDouble() }
+    val totalBankM3 = records.sumOf { it.bankVolumeM3.toDouble() }
     val totalTn = records.sumOf { it.weightTons.toDouble() }
 
     Card(
@@ -157,6 +169,11 @@ private fun HistoryTabContent(
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 18.sp,
                     color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    "Volumen en banco equiv.: ${"%.1f".format(totalBankM3)} m³",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             OutlinedButton(onClick = onExportAllCsv, enabled = records.isNotEmpty()) {
@@ -221,6 +238,11 @@ private fun HistoryTabContent(
                         color = MaterialTheme.colorScheme.secondary,
                     )
                 }
+                Text(
+                    "Banco: ${"%.1f".format(rec.bankVolumeM3)} m³ · ≈ ${"%.1f".format(rec.bateas22m3)} bateas (22m³)",
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 rec.formattedDelta()?.let { delta ->
                     Box(
                         modifier = Modifier
@@ -239,6 +261,7 @@ private fun HistoryTabContent(
 private fun MaterialsTabContent(
     materials: List<AggregateMaterial>,
     onAddClick: () -> Unit,
+    onEditClick: (AggregateMaterial) -> Unit,
     onDeleteMaterial: (Long) -> Unit,
 ) {
     Row(
@@ -246,7 +269,10 @@ private fun MaterialsTabContent(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("Catálogo de Áridos (Editable)", style = MaterialTheme.typography.titleMedium)
+        Column(modifier = Modifier.weight(1f)) {
+            Text("Catálogo de Áridos (Editable)", style = MaterialTheme.typography.titleMedium)
+            Text("Tocá cualquier árido para ajustar su densidad de laboratorio", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         Button(onClick = onAddClick) {
             Icon(Icons.Default.Add, contentDescription = null)
             Spacer(Modifier.width(4.dp))
@@ -258,7 +284,9 @@ private fun MaterialsTabContent(
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onEditClick(m) },
         ) {
             Row(
                 modifier = Modifier.padding(12.dp),
@@ -267,10 +295,13 @@ private fun MaterialsTabContent(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(m.name, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     Text(
-                        "Densidad: ${"%.2f".format(m.densityTnPerM3)} tn/m³ · Reposo: ${m.reposeAngleDeg.toInt()}° · Esponj.: ${"%.2f".format(m.defaultBulkingFactor)}×",
+                        "Densidad suelta: ${"%.2f".format(m.densityTnPerM3)} tn/m³ · Reposo: ${m.reposeAngleDeg.toInt()}° · Esponj.: ${"%.2f".format(m.defaultBulkingFactor)}×",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+                IconButton(onClick = { onEditClick(m) }) {
+                    Icon(Icons.Default.Edit, contentDescription = "Editar")
                 }
                 if (m.isCustom) {
                     IconButton(onClick = { onDeleteMaterial(m.id) }) {
@@ -372,24 +403,25 @@ private fun CalibrationAndHardwareTab(
 }
 
 @Composable
-private fun AddMaterialDialog(
+private fun EditOrAddMaterialDialog(
+    initial: AggregateMaterial?,
     onDismiss: () -> Unit,
     onSave: (AggregateMaterial) -> Unit,
 ) {
-    var name by remember { mutableStateOf("") }
-    var densityText by remember { mutableStateOf("1.55") }
-    var reposeText by remember { mutableStateOf("36") }
-    var bulkingText by remember { mutableStateOf("1.00") }
+    var name by remember { mutableStateOf(initial?.name ?: "") }
+    var densityText by remember { mutableStateOf(initial?.densityTnPerM3?.toString() ?: "1.55") }
+    var reposeText by remember { mutableStateOf(initial?.reposeAngleDeg?.toInt()?.toString() ?: "36") }
+    var bulkingText by remember { mutableStateOf(initial?.defaultBulkingFactor?.toString() ?: "1.00") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Agregar Árido / Material") },
+        title = { Text(if (initial == null) "Agregar Árido / Material" else "Editar Árido") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Nombre (ej. Arena Paraná)") }, singleLine = true)
-                OutlinedTextField(value = densityText, onValueChange = { densityText = it }, label = { Text("Densidad (tn/m³)") }, singleLine = true)
+                OutlinedTextField(value = densityText, onValueChange = { densityText = it }, label = { Text("Densidad aparente suelta (tn/m³)") }, singleLine = true)
                 OutlinedTextField(value = reposeText, onValueChange = { reposeText = it }, label = { Text("Ángulo de reposo (°)") }, singleLine = true)
-                OutlinedTextField(value = bulkingText, onValueChange = { bulkingText = it }, label = { Text("Factor esponjamiento") }, singleLine = true)
+                OutlinedTextField(value = bulkingText, onValueChange = { bulkingText = it }, label = { Text("Factor esponjamiento (≥ 1.00)") }, singleLine = true)
             }
         },
         confirmButton = {
@@ -398,11 +430,13 @@ private fun AddMaterialDialog(
                     if (name.isNotBlank()) {
                         onSave(
                             AggregateMaterial(
+                                id = initial?.id ?: 0L,
                                 name = name.trim(),
                                 densityTnPerM3 = densityText.replace(',', '.').toFloatOrNull() ?: 1.55f,
                                 reposeAngleDeg = reposeText.replace(',', '.').toFloatOrNull() ?: 36f,
-                                defaultBulkingFactor = bulkingText.replace(',', '.').toFloatOrNull() ?: 1.0f,
-                                isCustom = true,
+                                defaultBulkingFactor = (bulkingText.replace(',', '.').toFloatOrNull() ?: 1.0f).coerceAtLeast(1.0f),
+                                colorHex = initial?.colorHex ?: 0xFFD4A359,
+                                isCustom = initial?.isCustom ?: true,
                             )
                         )
                     }

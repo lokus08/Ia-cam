@@ -255,8 +255,9 @@ Java_com_acopioscan_app_bridge_NativeGeometryBridge_nativeClassifyScene(
     jfloatArray features14) {
     acopio::geom::SceneClassifierInput in{};
     if (features14 != nullptr && env->GetArrayLength(features14) >= 14) {
-        float f[14]{};
-        env->GetFloatArrayRegion(features14, 0, 14, f);
+        const jsize len = env->GetArrayLength(features14);
+        float f[15]{};
+        env->GetFloatArrayRegion(features14, 0, std::min<jsize>(len, 15), f);
         in.wall_left_ratio = f[0];
         in.wall_center_ratio = f[1];
         in.wall_right_ratio = f[2];
@@ -271,6 +272,7 @@ Java_com_acopioscan_app_bridge_NativeGeometryBridge_nativeClassifyScene(
         in.estimated_height_m = f[11];
         in.mean_distance_m = f[12];
         in.concavity_ratio = f[13];
+        in.multi_crest_count = (len >= 15) ? std::max(1, static_cast<int>(f[14])) : 1;
     }
     const auto c = acopio::geom::GeometricAndClassifier::ClassifyScene(in);
     float out[5] = {

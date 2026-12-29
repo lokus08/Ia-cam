@@ -70,8 +70,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // Physical Volume +/- acts as a glove-friendly shutter button during 3D scanning
-        if (activeTabIndex == 0 && !inReviewScreen &&
+        // Physical Volume +/- acts as a glove-friendly shutter button during 3D scanning (Free & Boxes)
+        if ((activeTabIndex == 0 || activeTabIndex == 1) && !inReviewScreen &&
             (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
         ) {
             volumeKeyTick.intValue++
@@ -216,6 +216,9 @@ class MainActivity : ComponentActivity() {
                                 materials = materials,
                                 initialSelectedBoxId = preselectedBoxId,
                                 hardwareProfile = hardwareProfile,
+                                visionEngine = visionEngine,
+                                cameraGranted = cameraGranted,
+                                volumeKeyTriggerTick = volumeKeyTick.intValue,
                                 onUpsertBox = {
                                     db.upsertBunkerBox(it)
                                     boxes = db.listBunkerBoxes()

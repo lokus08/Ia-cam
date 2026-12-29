@@ -48,6 +48,9 @@ public:
     /** Computes 2D polygon signed area (Shoelace formula; positive if CCW). */
     static double SignedPolygonArea2D(const std::vector<Vec2>& poly) noexcept;
 
+    /** Untangles accidental figure-8 crossed perimeter taps via 2-opt while preserving valid concave polygons. */
+    static bool UntangleSelfIntersections2Opt(std::vector<Vec3>& poly);
+
     /** Ensures counter-clockwise vertex ordering for consistent CDT orientation. */
     static void EnsureCounterClockwise(std::vector<Vec2>& poly);
     static void EnsureCounterClockwise(std::vector<Vec3>& poly);

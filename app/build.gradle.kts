@@ -14,8 +14,8 @@ android {
         // minSdk 29 (Android 10): covers Samsung Galaxy A31 (Android 10-12) AND Galaxy S25 Ultra (Android 15/16)
         minSdk = 29
         targetSdk = 35
-        versionCode = 100
-        versionName = "1.0.0"
+        versionCode = 110
+        versionName = "1.1.0"
 
         ndk {
             // Both Galaxy A31 (Helio P65) and Galaxy S25 Ultra (Snapdragon 8 Elite) are 64-bit arm64-v8a

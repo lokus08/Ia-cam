@@ -337,6 +337,7 @@ VolumeSolveResult TinDelaunaySolver::SolveFreeStockpile(
         closed.closure_error_m *= options.metric_scale_factor;
     }
 
+    BowditchClosure::UntangleSelfIntersections2Opt(perim);
     BowditchClosure::EnsureCounterClockwise(perim);
 
     // 2. Fit inclined ground base plane z_base(x, y) = a*x + b*y + c via RANSAC + OLS
@@ -622,6 +623,26 @@ VolumeSolveResult TinDelaunaySolver::SolveTriangulatedSurface(
     const double cell_area = (span_x / VolumeSolveResult::kHeatmapDim) *
                              (span_y / VolumeSolveResult::kHeatmapDim);
 
+    struct TriAabb {
+        double x0;
+        double x1;
+        double y0;
+        double y1;
+    };
+    std::vector<TriAabb> tri_aabbs;
+    tri_aabbs.reserve(res.mesh_triangles.size());
+    for (const auto& t : res.mesh_triangles) {
+        const Vec3& v0 = all_verts[static_cast<std::size_t>(t.i0)];
+        const Vec3& v1 = all_verts[static_cast<std::size_t>(t.i1)];
+        const Vec3& v2 = all_verts[static_cast<std::size_t>(t.i2)];
+        tri_aabbs.push_back(TriAabb{
+            std::min({v0.x, v1.x, v2.x}) - 1e-5,
+            std::max({v0.x, v1.x, v2.x}) + 1e-5,
+            std::min({v0.y, v1.y, v2.y}) - 1e-5,
+            std::max({v0.y, v1.y, v2.y}) + 1e-5,
+        });
+    }
+
     for (int gy = 0; gy < VolumeSolveResult::kHeatmapDim; ++gy) {
         const double py = min_y + ((static_cast<double>(gy) + 0.5) / VolumeSolveResult::kHeatmapDim) * span_y;
         for (int gx = 0; gx < VolumeSolveResult::kHeatmapDim; ++gx) {
@@ -632,9 +653,14 @@ VolumeSolveResult TinDelaunaySolver::SolveTriangulatedSurface(
             }
             ++inside_cells;
 
-            // Find triangle containing p for exact barycentric height
+            // Find triangle containing p for exact barycentric height (AABB pre-filtered)
             double h_val = 0.0;
-            for (const auto& t : res.mesh_triangles) {
+            for (std::size_t ti = 0; ti < res.mesh_triangles.size(); ++ti) {
+                const auto& box = tri_aabbs[ti];
+                if (px < box.x0 || px > box.x1 || py < box.y0 || py > box.y1) {
+                    continue;
+                }
+                const auto& t = res.mesh_triangles[ti];
                 if (BarycentricHeight(
                         p,
                         all_verts[static_cast<std::size_t>(t.i0)],

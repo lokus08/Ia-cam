@@ -180,6 +180,55 @@ void TestBunkerCellAndAutoClassifier() {
     std::cout << "[PASS] Optical Inclinometer & Neuro-Geometric Auto-Classifier\n";
 }
 
+void Test2OptAndBunkerEnhancements() {
+    // 1. Crossed figure-8 square (0,0)->(4,4)->(4,0)->(0,4) must untangle to simple 4x4 square (area = 16 m^2)
+    std::vector<Vec3> crossed{{0.0, 0.0, 0.0}, {4.0, 4.0, 0.0}, {4.0, 0.0, 0.0}, {0.0, 4.0, 0.0}};
+    const bool fixed = BowditchClosure::UntangleSelfIntersections2Opt(crossed);
+    REQUIRE(fixed);
+    BowditchClosure::EnsureCounterClockwise(crossed);
+    std::vector<Vec2> sq2d;
+    for (const auto& p : crossed) sq2d.push_back(Vec2{p.x, p.y});
+    REQUIRE(Near(BowditchClosure::SignedPolygonArea2D(sq2d), 16.0, 1e-4));
+
+    // Valid concave L-shape must NOT be modified by 2-opt
+    std::vector<Vec3> concave_l{
+        {0.0, 0.0, 0.0}, {4.0, 0.0, 0.0}, {4.0, 2.0, 0.0},
+        {2.0, 2.0, 0.0}, {2.0, 4.0, 0.0}, {0.0, 4.0, 0.0}
+    };
+    REQUIRE(!BowditchClosure::UntangleSelfIntersections2Opt(concave_l));
+
+    // 2. Bunker rapid profile front spillover beyond depth_m must increase volume
+    BunkerDefinition def{.wall_count = 3, .width_m = 6.0, .depth_m = 8.0, .wall_height_m = 2.5, .repose_angle_deg = 36.0};
+    BunkerRapidProfile flush{
+        .back_left_h_m = 2.0, .back_center_h_m = 2.0, .back_right_h_m = 2.0,
+        .mid_left_h_m = 1.0, .mid_center_h_m = 1.0, .mid_right_h_m = 1.0,
+        .toe_from_back_left_m = 8.0, .toe_from_back_center_m = 8.0, .toe_from_back_right_m = 8.0
+    };
+    BunkerRapidProfile spilled = flush;
+    spilled.toe_from_back_left_m = 9.2;
+    spilled.toe_from_back_center_m = 9.5;
+    spilled.toe_from_back_right_m = 9.2;
+    const auto v_flush = BunkerCellSolver::SolveFromRapidProfile(def, flush);
+    const auto v_spill = BunkerCellSolver::SolveFromRapidProfile(def, spilled);
+    REQUIRE(v_spill.volume_m3 > v_flush.volume_m3 + 3.0);
+
+    // 3. Bunker 3D local point cloud with occluded back-wall base (points observed only for y >= 0.8 m)
+    std::vector<WeightedPoint3D> cloud;
+    for (int iy = 2; iy < 16; ++iy) {
+        const double y = 8.0 * (static_cast<double>(iy) + 0.5) / 16.0;
+        const double h = 2.0 * (1.0 - y / 8.0);
+        for (int ix = 0; ix < 14; ++ix) {
+            const double x = 6.0 * (static_cast<double>(ix) + 0.5) / 14.0;
+            cloud.push_back(WeightedPoint3D{x, y, h, 1.0f});
+        }
+    }
+    const auto pc_res = BunkerCellSolver::SolveFromLocalPointCloud(def, cloud);
+    REQUIRE(pc_res.valid);
+    REQUIRE(pc_res.volume_m3 > 42.0 && pc_res.volume_m3 < 53.0);
+    std::cout << "[PASS] 2-Opt Untangler, Bunker Spillover & Occluded Back-Wall Extrapolation (vol="
+              << pc_res.volume_m3 << " m3)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -188,6 +237,7 @@ int main() {
     TestConcaveLoaderBiteExclusion();
     TestMonocularDepthRansacAlignment();
     TestBunkerCellAndAutoClassifier();
+    Test2OptAndBunkerEnhancements();
     std::cout << "ALL C++20 ACOPIOSCAN GEOMETRY TESTS PASSED!\n";
     return 0;
 }

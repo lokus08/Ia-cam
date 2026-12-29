@@ -3,6 +3,8 @@ package com.acopioscan.app.ar
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix as AndroidMatrix
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.Image
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
@@ -29,8 +31,8 @@ import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.sqrt
 
 data class ArHudTelemetry(
@@ -40,6 +42,7 @@ data class ArHudTelemetry(
     val centerHitDistanceM: Float = 0f,
     val perimeterCount: Int = 0,
     val perimeterLengthM: Float = 0f,
+    val firstSegmentLengthM: Float = 0f,
     val closingDistToStartM: Float = 0f,
     val crestCount: Int = 0,
     val surfacePointCount: Int = 0,
@@ -56,33 +59,59 @@ data class ArPreScanSnapshot(
     val arMetrics: ArPreScanGeometryMetrics,
 )
 
+/**
+ * Harvested scan geometry converted into right-handed **Topographic Z-up** (`X_east, Y_north, Z_up`)
+ * ready for C++20 `TinDelaunaySolver` or `BunkerCellSolver`.
+ */
 data class ArCaptureBundle(
-    val perimeterXyz: FloatArray,
-    val surfaceXyzw: FloatArray,
+    val perimeterTopoXyz: FloatArray,
+    val surfaceTopoXyzw: FloatArray,
     val keyframes: List<ArCapturedKeyframe>,
     val loopClosed: Boolean,
     val referencePhotoPath: String?,
+    val cameraInwardHintTopoXY: Pair<Float, Float>,
 )
 
 /**
- * Adaptive OpenGL ES + ARCore 6DoF Stockpile Renderer:
- * - Samsung Galaxy S25 Ultra: enables Config.DepthMode.RAW_DEPTH_ONLY (0.4..4.0 m, conf >= 180)
- *   + sparse feature points + automatic Depth-Anything-V2 keyframes beyond 4 m.
- * - Samsung Galaxy A31: runs ARCore 6DoF Tracking + sparse feature points + automatic multi-view
- *   keyframes every 0.85 m walked so Depth-Anything-V2-Small generates a dense 3D stockpile cloud.
+ * Thread-safe Adaptive OpenGL ES + ARCore 6DoF Stockpile & Box Renderer:
+ * - Samsung Galaxy S25 Ultra: Config.DepthMode.RAW_DEPTH_ONLY (0.4..4.0 m, conf >= 180)
+ *   + sparse feature points + upright Depth-Anything-V2 keyframes beyond 4 m.
+ * - Samsung Galaxy A31: ARCore 6DoF Tracking + rolling sparse anchor buffer + upright multi-view
+ *   keyframes every 0.80 m walked so Depth-Anything-V2-Small generates a dense 3D stockpile cloud
+ *   even on low-texture smooth sand.
+ * - Supports BOTH free-perimeter loop scanning AND 2-corner Box/Bunker front alignment!
  */
 class ArCoreStockpileRenderer(
     private val context: Context,
+    private val bunkerFrontMode: Boolean = false,
     private val onTelemetry: (ArHudTelemetry) -> Unit,
 ) : GLSurfaceView.Renderer {
 
+    private val sessionLock = Any()
     private val dataLock = Any()
 
     private var session: Session? = null
+    @Volatile
+    private var isSessionResumed = false
     private var rawDepthEnabled = false
     private var viewportW = 1
     private var viewportH = 1
     private var viewportChanged = false
+
+    private val backSensorOrientationDeg: Int by lazy {
+        runCatching {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            val backId = cm?.cameraIdList?.firstOrNull { id ->
+                cm.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            }
+            if (backId != null) {
+                cm.getCameraCharacteristics(backId).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            } else {
+                90
+            }
+        }.getOrDefault(90)
+    }
 
     // OpenGL handles
     private var cameraTextureId = 0
@@ -101,20 +130,22 @@ class ArCoreStockpileRenderer(
     private val vpMatrix = FloatArray(16)
     private val camToWorld = FloatArray(16)
 
-    // Captured stockpile geometry (guarded by dataLock)
-    private val perimeterPoints = mutableListOf<Vec3F>()
-    private val crestPoints = mutableListOf<Vec3F>()
-    private val surfacePointsXyzw = ArrayList<Float>(16_000)
+    // Captured stockpile geometry in ARCore World Y-up (converted to Topographic Z-up on harvest)
+    private val perimeterArPoints = mutableListOf<Vec3F>()
+    private val crestArPoints = mutableListOf<Vec3F>()
+    private val surfaceArPointsXyzw = ArrayList<Float>(16_000)
+    // Rolling ring buffer of recent 3D world anchor points so low-texture sand keyframes still lock RANSAC
+    private val rollingAnchorArPoints = ArrayDeque<Vec3F>(MAX_ROLLING_ANCHORS)
     private val capturedKeyframes = mutableListOf<ArCapturedKeyframe>()
     private var isLoopClosed = false
-    private var lastCenterHit: Vec3F? = null
+    private var lastCenterHitAr: Vec3F? = null
     private var lastCenterHitDistM = 0f
-    private var lastKeyframePos: Vec3F? = null
+    private var lastCameraForwardTopoXY: Pair<Float, Float> = 0f to 1f
+    private var lastKeyframePosAr: Vec3F? = null
     private var lastSurfaceHarvestMs = 0L
     private var lastTelemetryMs = 0L
     private var referencePhotoPath: String? = null
 
-    // Pending one-shot callbacks requested by UI thread
     @Volatile
     private var pendingPreScanCallback: ((ArPreScanSnapshot?) -> Unit)? = null
 
@@ -124,7 +155,7 @@ class ArCoreStockpileRenderer(
     @Volatile
     var autoCaptureActive: Boolean = false
 
-    fun resumeSession(): String? {
+    fun resumeSession(): String? = synchronized(sessionLock) {
         if (session == null) {
             val created = runCatching { Session(context) }
             if (created.isFailure) {
@@ -149,82 +180,108 @@ class ArCoreStockpileRenderer(
         }
         return runCatching {
             session?.resume()
+            isSessionResumed = true
             null
         }.getOrElse { ex ->
+            isSessionResumed = false
             val msg = ex.localizedMessage ?: "No se pudo reanudar la sesión AR"
             onTelemetry(ArHudTelemetry(errorMessage = msg, trackingHint = msg))
             msg
         }
     }
 
-    fun pauseSession() {
+    fun pauseSession() = synchronized(sessionLock) {
+        isSessionResumed = false
         runCatching { session?.pause() }
     }
 
     fun closeSession() {
-        runCatching { session?.close() }
-        session = null
-        clearScan()
+        synchronized(sessionLock) {
+            isSessionResumed = false
+            runCatching { session?.close() }
+            session = null
+        }
+        clearScan(recycleBitmaps = false)
     }
 
-    fun clearScan() = synchronized(dataLock) {
-        perimeterPoints.clear()
-        crestPoints.clear()
-        surfacePointsXyzw.clear()
-        capturedKeyframes.forEach { it.bitmap.recycle() }
+    fun clearScan(recycleBitmaps: Boolean = true) = synchronized(dataLock) {
+        perimeterArPoints.clear()
+        crestArPoints.clear()
+        surfaceArPointsXyzw.clear()
+        rollingAnchorArPoints.clear()
+        if (recycleBitmaps) {
+            capturedKeyframes.forEach { runCatching { if (!it.uprightBitmap.isRecycled) it.uprightBitmap.recycle() } }
+        }
         capturedKeyframes.clear()
         isLoopClosed = false
-        lastKeyframePos = null
+        lastKeyframePosAr = null
         referencePhotoPath = null
     }
 
+    private fun pushRollingAnchorLocked(pt: Vec3F) {
+        if (rollingAnchorArPoints.size >= MAX_ROLLING_ANCHORS) {
+            rollingAnchorArPoints.removeFirst()
+        }
+        rollingAnchorArPoints.addLast(pt)
+    }
+
     fun addPerimeterPointAtCenter(): Boolean = synchronized(dataLock) {
-        val hit = lastCenterHit ?: return false
+        val hit = lastCenterHitAr ?: return false
+        if (bunkerFrontMode) {
+            if (perimeterArPoints.size >= 2) return false
+            if (perimeterArPoints.isNotEmpty() && dist3(hit, perimeterArPoints.last()) < 0.20f) return false
+            perimeterArPoints.add(hit)
+            pushRollingAnchorLocked(hit)
+            if (perimeterArPoints.size == 1) pendingPhotoRequested = true
+            return true
+        }
+
         if (isLoopClosed) return false
-        if (perimeterPoints.size >= 3) {
-            val distStart = dist3(hit, perimeterPoints.first())
+        if (perimeterArPoints.size >= 3) {
+            val distStart = dist3(hit, perimeterArPoints.first())
             if (distStart <= 0.55f) {
-                // Closing shot back on vertex 0 for Bowditch loop closure
-                perimeterPoints.add(hit)
+                perimeterArPoints.add(hit)
                 isLoopClosed = true
                 pendingPhotoRequested = true
                 return true
             }
         }
-        if (perimeterPoints.isNotEmpty() && dist3(hit, perimeterPoints.last()) < 0.12f) {
+        if (perimeterArPoints.isNotEmpty() && dist3(hit, perimeterArPoints.last()) < 0.12f) {
             return false
         }
-        perimeterPoints.add(hit)
-        if (perimeterPoints.size == 1) {
+        perimeterArPoints.add(hit)
+        pushRollingAnchorLocked(hit)
+        if (perimeterArPoints.size == 1) {
             pendingPhotoRequested = true
         }
         true
     }
 
     fun closeLoopNow(): Boolean = synchronized(dataLock) {
-        if (perimeterPoints.size < 3 || isLoopClosed) return false
-        val closing = lastCenterHit?.takeIf { dist3(it, perimeterPoints.first()) < 1.5f }
-            ?: perimeterPoints.first()
-        perimeterPoints.add(closing)
+        if (bunkerFrontMode || perimeterArPoints.size < 3 || isLoopClosed) return false
+        val closing = lastCenterHitAr?.takeIf { dist3(it, perimeterArPoints.first()) < 1.5f }
+            ?: perimeterArPoints.first()
+        perimeterArPoints.add(closing)
         isLoopClosed = true
         true
     }
 
     fun undoLastPerimeterPoint() = synchronized(dataLock) {
-        if (perimeterPoints.isNotEmpty()) {
-            perimeterPoints.removeAt(perimeterPoints.lastIndex)
+        if (perimeterArPoints.isNotEmpty()) {
+            perimeterArPoints.removeAt(perimeterArPoints.lastIndex)
             isLoopClosed = false
         }
     }
 
     fun addCrestPointAtCenter(): Boolean = synchronized(dataLock) {
-        val hit = lastCenterHit ?: return false
-        crestPoints.add(hit)
+        val hit = lastCenterHitAr ?: return false
+        crestArPoints.add(hit)
+        pushRollingAnchorLocked(hit)
         // Manual crest taps carry strong weight (2.5) in the TIN Delaunay solver
-        surfacePointsXyzw.add(hit.x)
-        surfacePointsXyzw.add(hit.y)
-        surfacePointsXyzw.add(hit.z)
-        surfacePointsXyzw.add(2.5f)
+        surfaceArPointsXyzw.add(hit.x)
+        surfaceArPointsXyzw.add(hit.y)
+        surfaceArPointsXyzw.add(hit.z)
+        surfaceArPointsXyzw.add(2.5f)
         true
     }
 
@@ -233,20 +290,22 @@ class ArCoreStockpileRenderer(
     }
 
     fun harvestCaptureBundle(): ArCaptureBundle = synchronized(dataLock) {
-        val perim = FloatArray(perimeterPoints.size * 3)
-        perimeterPoints.forEachIndexed { idx, p ->
-            perim[idx * 3] = p.x
-            perim[idx * 3 + 1] = p.y
-            perim[idx * 3 + 2] = p.z
+        val perimAr = FloatArray(perimeterArPoints.size * 3)
+        perimeterArPoints.forEachIndexed { idx, p ->
+            perimAr[idx * 3] = p.x
+            perimAr[idx * 3 + 1] = p.y
+            perimAr[idx * 3 + 2] = p.z
         }
-        // Snapshot keyframes list (keep bitmaps alive until solver finishes)
-        val kfs = capturedKeyframes.toList()
+        val perimTopo = ArCoordinateTransform.arPackedXyzToTopo(perimAr)
+        val surfTopo = ArCoordinateTransform.arPackedXyzwToTopo(surfaceArPointsXyzw.toFloatArray())
+
         return ArCaptureBundle(
-            perimeterXyz = perim,
-            surfaceXyzw = surfacePointsXyzw.toFloatArray(),
-            keyframes = kfs,
+            perimeterTopoXyz = perimTopo,
+            surfaceTopoXyzw = surfTopo,
+            keyframes = capturedKeyframes.toList(),
             loopClosed = isLoopClosed,
             referencePhotoPath = referencePhotoPath,
+            cameraInwardHintTopoXY = lastCameraForwardTopoXY,
         )
     }
 
@@ -274,18 +333,40 @@ class ArCoreStockpileRenderer(
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
-        val s = session ?: return
 
-        if (viewportChanged) {
-            val rot = getDisplayRotation()
-            s.setDisplayGeometry(rot, viewportW, viewportH)
-            viewportChanged = false
+        val frame: Frame
+        val vertPlanes: Int
+        val horizPlanes: Int
+        val vertNormals = mutableListOf<FloatArray>()
+
+        synchronized(sessionLock) {
+            val s = session
+            if (s == null || !isSessionResumed) return
+
+            if (viewportChanged) {
+                s.setDisplayGeometry(getDisplayRotation(), viewportW, viewportH)
+                viewportChanged = false
+            }
+
+            frame = runCatching {
+                s.setCameraTextureName(cameraTextureId)
+                s.update()
+            }.getOrNull() ?: return
+
+            var vp = 0
+            var hp = 0
+            for (pl in s.getAllTrackables(Plane::class.java)) {
+                if (pl.trackingState != TrackingState.TRACKING || pl.subsumedBy != null) continue
+                if (pl.type == Plane.Type.VERTICAL) {
+                    vp++
+                    vertNormals.add(pl.centerPose.yAxis)
+                } else {
+                    hp++
+                }
+            }
+            vertPlanes = vp
+            horizPlanes = hp
         }
-
-        val frame = runCatching {
-            s.setCameraTextureName(cameraTextureId)
-            s.update()
-        }.getOrNull() ?: return
 
         drawCameraBackground(frame)
 
@@ -296,24 +377,22 @@ class ArCoreStockpileRenderer(
         Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
         camera.pose.toMatrix(camToWorld, 0)
 
-        val planes = s.getAllTrackables(Plane::class.java)
-        var horizPlanes = 0
-        var vertPlanes = 0
-        val vertNormals = mutableListOf<FloatArray>()
-        for (pl in planes) {
-            if (pl.trackingState != TrackingState.TRACKING || pl.subsumedBy != null) continue
-            if (pl.type == Plane.Type.VERTICAL) {
-                vertPlanes++
-                vertNormals.add(pl.centerPose.yAxis)
-            } else {
-                horizPlanes++
+        // Update horizontal forward viewing direction in Topographic XY:
+        // ARCore camera forward axis in AR world is -ZAxis = (-camToWorld[8], -camToWorld[9], -camToWorld[10])
+        // Converted to Topographic XY: topoX = arX = -camToWorld[8], topoY = -arZ = +camToWorld[10]
+        val fwdTopoX = -camToWorld[8]
+        val fwdTopoY = camToWorld[10]
+        val fwdNorm = hypot(fwdTopoX.toDouble(), fwdTopoY.toDouble()).toFloat()
+        if (fwdNorm > 1e-3f) {
+            synchronized(dataLock) {
+                lastCameraForwardTopoXY = (fwdTopoX / fwdNorm) to (fwdTopoY / fwdNorm)
             }
         }
 
         if (trackingOk) {
             updateCenterHit(frame, camera.pose.tx(), camera.pose.ty(), camera.pose.tz())
             val now = System.currentTimeMillis()
-            if (autoCaptureActive && now - lastSurfaceHarvestMs >= 260L) {
+            if (autoCaptureActive && now - lastSurfaceHarvestMs >= 250L) {
                 lastSurfaceHarvestMs = now
                 harvestSurfaceSamples(frame, camera)
             }
@@ -323,7 +402,6 @@ class ArCoreStockpileRenderer(
             }
         }
 
-        // One-shot 3-second pre-scan capture request
         val preScanCb = pendingPreScanCallback
         if (preScanCb != null) {
             pendingPreScanCallback = null
@@ -349,7 +427,6 @@ class ArCoreStockpileRenderer(
         var chosen: Vec3F? = null
         var chosenDist = 0f
 
-        // Priority 1: Tracked horizontal/vertical Plane hit inside polygon
         for (h in hits) {
             val t = h.trackable
             if (t is Plane && t.isPoseInPolygon(h.hitPose)) {
@@ -359,7 +436,6 @@ class ArCoreStockpileRenderer(
                 break
             }
         }
-        // Priority 2: Depth point or oriented feature point hit
         if (chosen == null) {
             for (h in hits) {
                 val t = h.trackable
@@ -371,7 +447,6 @@ class ArCoreStockpileRenderer(
                 }
             }
         }
-        // Priority 3: Any hit test result within realistic field range (0.4..14 m)
         if (chosen == null && hits.isNotEmpty()) {
             val p = hits.first().hitPose
             val d = dist3(Vec3F(p.tx(), p.ty(), p.tz()), Vec3F(camX, camY, camZ))
@@ -382,41 +457,43 @@ class ArCoreStockpileRenderer(
         }
 
         synchronized(dataLock) {
-            lastCenterHit = chosen
+            lastCenterHitAr = chosen
             lastCenterHitDistM = chosenDist
         }
     }
 
     private fun harvestSurfaceSamples(frame: Frame, camera: com.google.ar.core.Camera) {
-        val camPos = Vec3F(camera.pose.tx(), camera.pose.ty(), camera.pose.tz())
+        val camPosAr = Vec3F(camera.pose.tx(), camera.pose.ty(), camera.pose.tz())
         val camWorldMat = FloatArray(16)
         camera.pose.toMatrix(camWorldMat, 0)
 
-        // 1. Always harvest sparse ARCore feature points (works on BOTH Galaxy A31 & S25 Ultra)
-        val sparseForKeyframe = ArrayList<Float>(300)
+        // 1. Harvest sparse ARCore feature points (both Galaxy A31 & S25 Ultra) + feed rolling anchor buffer
+        val frameSparse = ArrayList<Float>(360)
         runCatching {
             frame.acquirePointCloud().use { pc ->
                 val buf = pc.points
                 buf.rewind()
                 synchronized(dataLock) {
                     var added = 0
-                    while (buf.remaining() >= 4 && added < 180) {
+                    while (buf.remaining() >= 4 && added < 200) {
                         val x = buf.get()
                         val y = buf.get()
                         val z = buf.get()
                         val conf = buf.get()
-                        if (conf >= 0.35f) {
-                            val d = dist3(Vec3F(x, y, z), camPos)
-                            if (d in 0.45f..10.5f) {
-                                sparseForKeyframe.add(x)
-                                sparseForKeyframe.add(y)
-                                sparseForKeyframe.add(z)
-                                if (surfacePointsXyzw.size < MAX_SURFACE_FLOATS) {
+                        if (conf >= 0.25f) {
+                            val pt = Vec3F(x, y, z)
+                            val d = dist3(pt, camPosAr)
+                            if (d in 0.40f..11.5f) {
+                                frameSparse.add(x)
+                                frameSparse.add(y)
+                                frameSparse.add(z)
+                                pushRollingAnchorLocked(pt)
+                                if (conf >= 0.35f && surfaceArPointsXyzw.size < MAX_SURFACE_FLOATS) {
                                     val w = (conf / max(0.5f, d * d)).coerceIn(0.05f, 1.5f)
-                                    surfacePointsXyzw.add(x)
-                                    surfacePointsXyzw.add(y)
-                                    surfacePointsXyzw.add(z)
-                                    surfacePointsXyzw.add(w)
+                                    surfaceArPointsXyzw.add(x)
+                                    surfaceArPointsXyzw.add(y)
+                                    surfaceArPointsXyzw.add(z)
+                                    surfaceArPointsXyzw.add(w)
                                     added++
                                 }
                             }
@@ -431,36 +508,55 @@ class ArCoreStockpileRenderer(
             harvestRawDepth(frame, camera, camWorldMat)
         }
 
-        // 3. Auto-capture multi-view Keyframes every 0.85 m walked (powers Depth-Anything-V2 on A31 & >4 m S25)
-        val shouldCaptureKf = synchronized(dataLock) {
-            capturedKeyframes.size < MAX_KEYFRAMES &&
-                sparseForKeyframe.size >= 18 &&
-                (lastKeyframePos == null || dist3(camPos, lastKeyframePos!!) >= 0.85f)
+        // 3. Auto-capture upright multi-view Keyframes every 0.80 m walked (powers Depth-Anything-V2 on A31 & >4 m S25)
+        val combinedSparseForKf: FloatArray? = synchronized(dataLock) {
+            val enoughAnchors = (frameSparse.size / 3 + rollingAnchorArPoints.size) >= 8
+            val walkedEnough = lastKeyframePosAr == null || dist3(camPosAr, lastKeyframePosAr!!) >= 0.80f
+            if (capturedKeyframes.size < MAX_KEYFRAMES && enoughAnchors && walkedEnough) {
+                val merged = ArrayList<Float>(frameSparse.size + rollingAnchorArPoints.size * 3)
+                merged.addAll(frameSparse)
+                for (anc in rollingAnchorArPoints) {
+                    merged.add(anc.x)
+                    merged.add(anc.y)
+                    merged.add(anc.z)
+                }
+                merged.toFloatArray()
+            } else {
+                null
+            }
         }
-        if (shouldCaptureKf) {
+
+        if (combinedSparseForKf != null) {
             runCatching {
                 frame.acquireCameraImage().use { img ->
                     val intrinsics = camera.imageIntrinsics
                     val dims = intrinsics.imageDimensions
                     val fl = intrinsics.focalLength
                     val pp = intrinsics.principalPoint
-                    val bmp = yuv420ToRgbBitmap(img, targetMaxDim = 686)
-                    val scaleX = bmp.width.toFloat() / dims[0].coerceAtLeast(1)
-                    val scaleY = bmp.height.toFloat() / dims[1].coerceAtLeast(1)
+                    val sensorBmp = yuv420ToRgbBitmap(img, targetMaxDim = 686)
+                    val sensorW = sensorBmp.width
+                    val sensorH = sensorBmp.height
+                    val scaleX = sensorW.toFloat() / dims[0].coerceAtLeast(1)
+                    val scaleY = sensorH.toFloat() / dims[1].coerceAtLeast(1)
+
+                    val rotCwDeg = computeSensorToUprightCwDeg()
+                    val uprightBmp = rotateBitmapCw(sensorBmp, rotCwDeg)
+
                     val kf = ArCapturedKeyframe(
-                        bitmap = bmp,
+                        uprightBitmap = uprightBmp,
+                        sensorToUprightRotationDeg = rotCwDeg,
                         cameraToWorldMatrix16 = camWorldMat,
                         fx = fl[0] * scaleX,
                         fy = fl[1] * scaleY,
                         cx = pp[0] * scaleX,
                         cy = pp[1] * scaleY,
-                        sensorWidth = bmp.width,
-                        sensorHeight = bmp.height,
-                        sparseWorldPointsXyz = sparseForKeyframe.toFloatArray(),
+                        sensorWidth = sensorW,
+                        sensorHeight = sensorH,
+                        sparseArWorldPointsXyz = combinedSparseForKf,
                     )
                     synchronized(dataLock) {
                         capturedKeyframes.add(kf)
-                        lastKeyframePos = camPos
+                        lastKeyframePosAr = camPosAr
                     }
                 }
             }
@@ -502,7 +598,7 @@ class ArCoreStockpileRenderer(
                 while (y < dH - stepY) {
                     var x = stepX
                     while (x < dW - stepX) {
-                        if (surfacePointsXyzw.size >= MAX_SURFACE_FLOATS) return
+                        if (surfaceArPointsXyzw.size >= MAX_SURFACE_FLOATS) return
                         val conf = cBuf.get(y * cRowStride + x).toInt() and 0xFF
                         if (conf >= 180) {
                             val depthMm = dBuf.getShort(y * dRowStride + x * 2).toInt() and 0xFFFF
@@ -514,10 +610,10 @@ class ArCoreStockpileRenderer(
                                 localPt[3] = 1f
                                 Matrix.multiplyMV(worldPt, 0, camWorldMat, 0, localPt, 0)
                                 val w = ((conf / 255f) / max(0.35f, zM * zM)).coerceIn(0.1f, 3.0f)
-                                surfacePointsXyzw.add(worldPt[0])
-                                surfacePointsXyzw.add(worldPt[1])
-                                surfacePointsXyzw.add(worldPt[2])
-                                surfacePointsXyzw.add(w)
+                                surfaceArPointsXyzw.add(worldPt[0])
+                                surfaceArPointsXyzw.add(worldPt[1])
+                                surfaceArPointsXyzw.add(worldPt[2])
+                                surfaceArPointsXyzw.add(w)
                             }
                         }
                         x += stepX
@@ -550,13 +646,7 @@ class ArCoreStockpileRenderer(
             }
         }
 
-        // Estimate sparse 3D bounding box + mean distance for Auto-Classifier
-        var minX = Float.POSITIVE_INFINITY
-        var maxX = Float.NEGATIVE_INFINITY
-        var minY = Float.POSITIVE_INFINITY
-        var maxY = Float.NEGATIVE_INFINITY
-        var minZ = Float.POSITIVE_INFINITY
-        var maxZ = Float.NEGATIVE_INFINITY
+        val topoPts = ArrayList<Float>(600)
         var distSum = 0f
         var cnt = 0
         val camPos = Vec3F(frame.camera.pose.tx(), frame.camera.pose.ty(), frame.camera.pose.tz())
@@ -569,12 +659,13 @@ class ArCoreStockpileRenderer(
                     val y = b.get()
                     val z = b.get()
                     val c = b.get()
-                    if (c >= 0.3f) {
+                    if (c >= 0.25f) {
                         val d = dist3(Vec3F(x, y, z), camPos)
                         if (d in 0.5f..18f) {
-                            minX = min(minX, x); maxX = max(maxX, x)
-                            minY = min(minY, y); maxY = max(maxY, y)
-                            minZ = min(minZ, z); maxZ = max(maxZ, z)
+                            val t = ArCoordinateTransform.arToTopo(x, y, z)
+                            topoPts.add(t.x)
+                            topoPts.add(t.y)
+                            topoPts.add(t.z)
                             distSum += d
                             cnt++
                         }
@@ -582,15 +673,26 @@ class ArCoreStockpileRenderer(
                 }
             }
         }
-        val estW = if (cnt >= 10) (maxX - minX).coerceIn(0.8f, 40f) else 3.5f
-        val estL = if (cnt >= 10) (maxZ - minZ).coerceIn(0.8f, 40f) else 3.5f
-        val estH = if (cnt >= 10) (maxY - minY).coerceIn(0.4f, 15f) else 1.8f
+
+        // Include rolling anchors if single frame had very few sparse features
+        if (cnt < 16) {
+            synchronized(dataLock) {
+                for (anc in rollingAnchorArPoints) {
+                    val t = ArCoordinateTransform.arToTopo(anc)
+                    topoPts.add(t.x)
+                    topoPts.add(t.y)
+                    topoPts.add(t.z)
+                }
+            }
+        }
+
+        val pca = ArCoordinateTransform.analyzePointCloudPcaAndConcavity(topoPts.toFloatArray())
         val meanD = if (cnt >= 5) distSum / cnt else 3.2f
 
         val uprightBmp = runCatching {
             frame.acquireCameraImage().use { img ->
-                val landscape = yuv420ToRgbBitmap(img, targetMaxDim = 512)
-                rotateBitmapUpright(landscape)
+                val sensorBmp = yuv420ToRgbBitmap(img, targetMaxDim = 512)
+                rotateBitmapCw(sensorBmp, computeSensorToUprightCwDeg())
             }
         }.getOrNull()
 
@@ -603,11 +705,12 @@ class ArCoreStockpileRenderer(
             arVerticalPlanes = vertPlanes,
             arOrthogonalWalls = ortho,
             arTrackingStable = trackingOk,
-            estimatedWidthM = estW,
-            estimatedLengthM = estL,
-            estimatedHeightM = estH,
+            estimatedWidthM = pca.widthM,
+            estimatedLengthM = pca.lengthM,
+            estimatedHeightM = pca.heightM,
             meanDistanceM = meanD,
-            concavityRatio = 0.08f,
+            concavityRatio = pca.concavityRatio,
+            multiCrestCount = pca.multiCrestCount,
         )
         callback(ArPreScanSnapshot(uprightBmp, metrics))
     }
@@ -615,8 +718,8 @@ class ArCoreStockpileRenderer(
     private fun captureReferencePhoto(frame: Frame) {
         runCatching {
             frame.acquireCameraImage().use { img ->
-                val landscape = yuv420ToRgbBitmap(img, targetMaxDim = 720)
-                val upright = rotateBitmapUpright(landscape)
+                val sensorBmp = yuv420ToRgbBitmap(img, targetMaxDim = 720)
+                val upright = rotateBitmapCw(sensorBmp, computeSensorToUprightCwDeg())
                 val dir = File(context.filesDir, "photos").apply { mkdirs() }
                 val f = File(dir, "acopio_${System.currentTimeMillis()}.jpg")
                 FileOutputStream(f).use { upright.compress(Bitmap.CompressFormat.JPEG, 82, it) }
@@ -632,42 +735,60 @@ class ArCoreStockpileRenderer(
         vertPlanes: Int,
         horizPlanes: Int,
     ) {
-        val hint = if (trackingOk) {
-            when {
-                perimeterPoints.isEmpty() -> "Apuntá al borde del acopio y tocá '+' (o Vol+) para marcar vértices"
-                !isLoopClosed && perimeterPoints.size < 3 -> "Seguí rodeando el borde (${perimeterPoints.size}/3+ puntos)"
-                !isLoopClosed -> "Volvé al primer punto (verde) o tocá 'Cerrar Lazo' para corrección Bowditch"
-                else -> "Lazo cerrado · Tocá 'Calcular 3D' o marcá cimas adicionales"
-            }
-        } else {
-            when (reason) {
-                TrackingFailureReason.INSUFFICIENT_LIGHT -> "Poca luz: iluminá o cambiá a modo Geométrico"
-                TrackingFailureReason.EXCESSIVE_MOTION -> "Mové el teléfono más despacio"
-                TrackingFailureReason.INSUFFICIENT_FEATURES -> "Poca textura visual: apuntá hacia los bordes del árido"
-                else -> "Calibrando tracking 6DoF... mové lateralmente 30 cm"
-            }
-        }
-
         val snapshot = synchronized(dataLock) {
-            var perimLen = 0f
-            for (i in 1 until perimeterPoints.size) {
-                perimLen += dist3(perimeterPoints[i - 1], perimeterPoints[i])
+            val pCnt = perimeterArPoints.size
+            val hint = if (trackingOk) {
+                if (bunkerFrontMode) {
+                    when (pCnt) {
+                        0 -> "Paso 1: Apuntá a la ESQUINA FRONTAL IZQUIERDA del Box y tocá '+'"
+                        1 -> "Paso 2: Apuntá a la ESQUINA FRONTAL DERECHA del Box y tocá '+'"
+                        else -> "Frente alineado · Barré el interior del Box 5–10 s y tocá 'Calcular Box 3D'"
+                    }
+                } else {
+                    when {
+                        pCnt == 0 -> "Apuntá al borde del acopio y tocá '+' (o Vol+) para marcar vértices"
+                        !isLoopClosed && pCnt < 3 -> "Seguí rodeando el borde ($pCnt/3+ puntos)"
+                        !isLoopClosed -> "Volvé al punto verde inicial o tocá 'Cerrar' para ajuste Bowditch"
+                        else -> "Lazo cerrado · Tocá 'Calcular 3D' o marcá cimas adicionales"
+                    }
+                }
+            } else {
+                when (reason) {
+                    TrackingFailureReason.INSUFFICIENT_LIGHT -> "Poca luz: iluminá o cambiá a modo Geométrico"
+                    TrackingFailureReason.EXCESSIVE_MOTION -> "Mové el teléfono más despacio"
+                    TrackingFailureReason.INSUFFICIENT_FEATURES -> "Poca textura visual: apuntá hacia los bordes del árido"
+                    else -> "Calibrando tracking 6DoF... mové lateralmente 30 cm"
+                }
             }
-            val closeDist = if (perimeterPoints.isNotEmpty() && lastCenterHit != null) {
-                dist3(perimeterPoints.first(), lastCenterHit!!)
+
+            var perimLen = 0f
+            for (i in 1 until perimeterArPoints.size) {
+                perimLen += dist3(perimeterArPoints[i - 1], perimeterArPoints[i])
+            }
+            val firstSeg = if (perimeterArPoints.size >= 2) {
+                // Horizontal distance between V1 and V2 in ARCore XZ (= Topographic XY)
+                val a = perimeterArPoints[0]
+                val b = perimeterArPoints[1]
+                hypot((b.x - a.x).toDouble(), (b.z - a.z).toDouble()).toFloat()
+            } else {
+                0f
+            }
+            val closeDist = if (perimeterArPoints.isNotEmpty() && lastCenterHitAr != null) {
+                dist3(perimeterArPoints.first(), lastCenterHitAr!!)
             } else {
                 0f
             }
             ArHudTelemetry(
                 trackingOk = trackingOk,
                 trackingHint = hint,
-                hasCenterHit = lastCenterHit != null,
+                hasCenterHit = lastCenterHitAr != null,
                 centerHitDistanceM = lastCenterHitDistM,
-                perimeterCount = perimeterPoints.size,
+                perimeterCount = pCnt,
                 perimeterLengthM = perimLen,
+                firstSegmentLengthM = firstSeg,
                 closingDistToStartM = closeDist,
-                crestCount = crestPoints.size,
-                surfacePointCount = surfacePointsXyzw.size / 4,
+                crestCount = crestArPoints.size,
+                surfacePointCount = surfaceArPointsXyzw.size / 4,
                 keyframeCount = capturedKeyframes.size,
                 rawDepthActive = rawDepthEnabled,
                 detectedVerticalWalls = vertPlanes,
@@ -713,9 +834,9 @@ class ArCoreStockpileRenderer(
         val hitCopy: Vec3F?
         val closedCopy: Boolean
         synchronized(dataLock) {
-            perimCopy = perimeterPoints.toList()
-            crestCopy = crestPoints.toList()
-            hitCopy = lastCenterHit
+            perimCopy = perimeterArPoints.toList()
+            crestCopy = crestArPoints.toList()
+            hitCopy = lastCenterHitAr
             closedCopy = isLoopClosed
         }
 
@@ -727,7 +848,6 @@ class ArCoreStockpileRenderer(
         GLES20.glUniformMatrix4fv(mvpLoc, 1, false, vpMatrix, 0)
         GLES20.glEnableVertexAttribArray(posLoc)
 
-        // Draw perimeter polyline (Solar Amber)
         if (perimCopy.size >= 2) {
             val arr = FloatArray(perimCopy.size * 3)
             perimCopy.forEachIndexed { i, p ->
@@ -740,7 +860,6 @@ class ArCoreStockpileRenderer(
             GLES20.glDrawArrays(if (closedCopy) GLES20.GL_LINE_LOOP else GLES20.GL_LINE_STRIP, 0, perimCopy.size)
         }
 
-        // Draw perimeter vertices (Start vertex bright Emerald, others Amber)
         if (perimCopy.isNotEmpty()) {
             val startBuf = toFloatBuffer(floatArrayOf(perimCopy[0].x, perimCopy[0].y, perimCopy[0].z))
             GLES20.glUniform1f(szLoc, 28f)
@@ -763,7 +882,6 @@ class ArCoreStockpileRenderer(
             }
         }
 
-        // Draw crest markers (Cyan)
         if (crestCopy.isNotEmpty()) {
             val arr = FloatArray(crestCopy.size * 3)
             crestCopy.forEachIndexed { i, p ->
@@ -776,7 +894,6 @@ class ArCoreStockpileRenderer(
             GLES20.glDrawArrays(GLES20.GL_POINTS, 0, crestCopy.size)
         }
 
-        // Draw live target reticle point on surface
         if (hitCopy != null) {
             val fb = toFloatBuffer(floatArrayOf(hitCopy.x, hitCopy.y, hitCopy.z))
             GLES20.glUniform1f(szLoc, 22f)
@@ -794,16 +911,21 @@ class ArCoreStockpileRenderer(
         return runCatching { wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0 }.getOrDefault(Surface.ROTATION_0)
     }
 
-    private fun rotateBitmapUpright(src: Bitmap): Bitmap {
-        val deg = when (getDisplayRotation()) {
-            Surface.ROTATION_0 -> 90f
-            Surface.ROTATION_90 -> 0f
-            Surface.ROTATION_180 -> 270f
-            Surface.ROTATION_270 -> 180f
-            else -> 90f
+    private fun computeSensorToUprightCwDeg(): Int {
+        val displayDeg = when (getDisplayRotation()) {
+            Surface.ROTATION_0 -> 0
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
         }
-        if (deg == 0f) return src
-        val m = AndroidMatrix().apply { postRotate(deg) }
+        return ((backSensorOrientationDeg - displayDeg) % 360 + 360) % 360
+    }
+
+    private fun rotateBitmapCw(src: Bitmap, cwDeg: Int): Bitmap {
+        val norm = ((cwDeg % 360) + 360) % 360
+        if (norm == 0) return src
+        val m = AndroidMatrix().apply { postRotate(norm.toFloat()) }
         val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
         if (rotated !== src) src.recycle()
         return rotated
@@ -812,6 +934,7 @@ class ArCoreStockpileRenderer(
     companion object {
         private const val MAX_SURFACE_FLOATS = 18_000 * 4
         private const val MAX_KEYFRAMES = 12
+        private const val MAX_ROLLING_ANCHORS = 420
 
         private fun dist3(a: Vec3F, b: Vec3F): Float {
             val dx = a.x - b.x
@@ -826,9 +949,6 @@ class ArCoreStockpileRenderer(
                 position(0)
             }
 
-        /**
-         * Stride-safe YUV_420_888 to RGB Bitmap conversion (safe on Galaxy A31 MediaTek & S25 Ultra Snapdragon).
-         */
         fun yuv420ToRgbBitmap(image: Image, targetMaxDim: Int = 686): Bitmap {
             val w = image.width
             val h = image.height

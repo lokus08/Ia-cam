@@ -23,13 +23,16 @@ import java.util.Locale
 
 /**
  * 100% Offline Field Report Generator ($0):
- * - Native Android PdfDocument A4 report with elevation heatmap, cross-section profile,
- *   site photo, metric uncertainty range, GPS coordinates, and historical delta.
- * - Excel-ready CSV (semicolon delimiter for LATAM/Argentina Excel) shareable via WhatsApp/Email.
+ * - Native Android PdfDocument A4 report with elevation heatmap (live or persisted PNG),
+ *   cross-section profile (or schematic talud diagram for geometric/history re-exports),
+ *   loose vs bank volume, truck load equivalents, site photo, GPS, and historical delta.
+ * - Native Excel Argentina/LATAM CSV (UTF-8 BOM + `;` column delimiter + `,` decimal separator
+ *   so Excel opens numeric columns directly for `=SUMA(...)` without turning `12.10` into dates!).
  */
 object ReportExporter {
 
-    private val dateFmt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
+    private val arLocale: Locale = Locale.forLanguageTag("es-AR")
+    private val dateFmt = SimpleDateFormat("dd/MM/yyyy HH:mm", arLocale)
     private val fileFmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
 
     fun buildTopographicHeatmapBitmap(solve: VolumeSolveUi, sizePx: Int = 256): Bitmap {
@@ -47,7 +50,22 @@ object ReportExporter {
             }
         }
         bmp.setPixels(pixels, 0, 64, 0, 0, 64, 64)
-        return Bitmap.createScaledBitmap(bmp, sizePx, sizePx, true)
+        val scaled = Bitmap.createScaledBitmap(bmp, sizePx, sizePx, true)
+        if (scaled !== bmp) bmp.recycle()
+        return scaled
+    }
+
+    /** Persists the 256x256 topographic heatmap PNG so re-exporting PDFs from Historial retains the 3D map. */
+    fun saveHeatmapSnapshotPng(context: Context, solve: VolumeSolveUi, timestampMs: Long): String? {
+        if (!solve.valid || solve.triangleCount <= 0) return null
+        return runCatching {
+            val dir = File(context.filesDir, "heatmaps").apply { mkdirs() }
+            val outFile = File(dir, "heatmap_$timestampMs.png")
+            val bmp = buildTopographicHeatmapBitmap(solve, 256)
+            FileOutputStream(outFile).use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+            bmp.recycle()
+            outFile.absolutePath
+        }.getOrNull()
     }
 
     fun elevationColor(t: Float): Int {
@@ -117,7 +135,7 @@ object ReportExporter {
             style = Paint.Style.STROKE
             strokeWidth = 1f
         }
-        val kpiRect = RectF(30f, 102f, 565f, 208f)
+        val kpiRect = RectF(30f, 100f, 565f, 222f)
         canvas.drawRoundRect(kpiRect, 8f, 8f, cardBg)
         canvas.drawRoundRect(kpiRect, 8f, 8f, cardBorder)
 
@@ -133,42 +151,51 @@ object ReportExporter {
         }
         val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(30, 41, 59)
-            textSize = 10.5f
+            textSize = 10.2f
         }
 
-        canvas.drawText("ACOPÍO: ${record.title.uppercase()}", 44f, 122f, labelPaint)
-        canvas.drawText("${"%.2f".format(record.volumeM3)} m³", 44f, 156f, bigNumPaint)
+        canvas.drawText("ACOPIO: ${record.title.uppercase()}", 44f, 120f, labelPaint)
+        canvas.drawText("${"%.2f".format(arLocale, record.volumeM3)} m³ (suelto)", 44f, 152f, bigNumPaint)
         canvas.drawText(
-            "Rango: ${"%.1f".format(record.volumeMinM3)} – ${"%.1f".format(record.volumeMaxM3)} m³ (±${"%.1f".format(record.uncertaintyPct)}%)",
-            44f, 175f, bodyPaint
+            "Rango: ${"%.1f".format(arLocale, record.volumeMinM3)} – ${"%.1f".format(arLocale, record.volumeMaxM3)} m³ (±${"%.1f".format(arLocale, record.uncertaintyPct)}%)",
+            44f, 170f, bodyPaint
+        )
+        canvas.drawText(
+            "Vol. en banco (esp. ${"%.2f".format(arLocale, record.bulkingFactor)}×): ${"%.2f".format(arLocale, record.bankVolumeM3)} m³  ·  ≈ ${"%.1f".format(arLocale, record.bateas22m3)} bateas (22 m³)",
+            44f, 187f, bodyPaint
         )
 
-        canvas.drawText("PESO ESTIMADO (${record.materialName})", 300f, 122f, labelPaint)
-        canvas.drawText("${"%.2f".format(record.weightTons)} tn", 300f, 156f, bigNumPaint)
+        canvas.drawText("PESO ESTIMADO (${record.materialName})", 318f, 120f, labelPaint)
+        canvas.drawText("${"%.2f".format(arLocale, record.weightTons)} tn", 318f, 152f, bigNumPaint)
         canvas.drawText(
-            "Densidad: ${"%.2f".format(record.densityTnPerM3)} tn/m³ · Factor hum/comp: ${"%.2f".format(record.moistureCorrectionFactor)}",
-            300f, 175f, bodyPaint
+            "Densidad suelta: ${"%.2f".format(arLocale, record.densityTnPerM3)} tn/m³ · Hum/Comp: ${"%.2f".format(arLocale, record.moistureCorrectionFactor)}×",
+            318f, 170f, bodyPaint
         )
+        canvas.drawText(
+            "Equivalente: ≈ ${"%.1f".format(arLocale, record.trucks8m3)} volcadores (8 m³)",
+            318f, 187f, bodyPaint
+        )
+
         record.formattedDelta()?.let { delta ->
             val deltaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(0, 122, 153)
                 textSize = 10.5f
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             }
-            canvas.drawText("Variación vs medición previa: $delta", 44f, 196f, deltaPaint)
+            canvas.drawText("Variación vs medición previa: $delta", 44f, 208f, deltaPaint)
         }
 
         // Technical metrics table
-        var y = 232f
+        var y = 246f
         canvas.drawText("PARÁMETROS TOPOGRÁFICOS Y CALIDAD DE ESCANEO", 30f, y, labelPaint)
         y += 16f
         val rows = listOf(
-            "Tipo detectado: ${record.stockpileType.displayName}" to "Área de base: ${"%.2f".format(record.baseAreaM2)} m²",
-            "Perímetro base: ${"%.2f".format(record.perimeterM)} m" to "Altura máxima: ${"%.2f".format(record.maxHeightM)} m",
-            "Pendiente plano base: ${"%.1f".format(record.baseSlopeDeg)}°" to "Cobertura real 3D: ${"%.0f".format(record.coveragePct)}%",
-            "Error cierre Bowditch: ${"%.2f".format(record.closureDriftM)} m" to
+            "Tipo detectado: ${record.stockpileType.displayName}" to "Área de base: ${"%.2f".format(arLocale, record.baseAreaM2)} m²",
+            "Perímetro base: ${"%.2f".format(arLocale, record.perimeterM)} m" to "Altura máxima: ${"%.2f".format(arLocale, record.maxHeightM)} m",
+            "Pendiente plano base: ${"%.1f".format(arLocale, record.baseSlopeDeg)}°" to "Cobertura real 3D: ${"%.0f".format(arLocale, record.coveragePct)}%",
+            "Error cierre Bowditch: ${"%.2f".format(arLocale, record.closureDriftM)} m" to
                 (if (record.latitude != null && record.longitude != null) {
-                    "GPS: ${"%.5f".format(record.latitude)}, ${"%.5f".format(record.longitude)}"
+                    "GPS: ${"%.5f".format(Locale.US, record.latitude)}, ${"%.5f".format(Locale.US, record.longitude)}"
                 } else {
                     "GPS: Sin señal / Offline"
                 })
@@ -179,27 +206,40 @@ object ReportExporter {
             y += 17f
         }
 
-        // Visual plots: Topographic Elevation Heatmap (left) + Site Photo or Cross-Section (right)
-        y += 12f
+        // Visual plots: Topographic Elevation Heatmap (live solve OR persisted PNG OR schematic) + Cross-section
+        y += 10f
         val plotTop = y
-        if (solve != null && solve.valid) {
+        val savedHeatFile = record.heatmapPath?.let { File(it) }
+
+        if (solve != null && solve.valid && solve.triangleCount > 0) {
             canvas.drawText("MAPA TOPOGRÁFICO DE ELEVACIONES (TIN DELAUNAY)", 30f, plotTop, labelPaint)
             val heatBmp = buildTopographicHeatmapBitmap(solve, 230)
             canvas.drawBitmap(heatBmp, 30f, plotTop + 8f, null)
             canvas.drawRect(30f, plotTop + 8f, 260f, plotTop + 238f, cardBorder)
             heatBmp.recycle()
 
-            // Cross-section profile chart on right
             canvas.drawText("PERFIL TRANSVERSAL DE ALTURA (m)", 295f, plotTop, labelPaint)
             val chartRect = RectF(295f, plotTop + 8f, 565f, plotTop + 140f)
             drawCrossSectionChart(canvas, chartRect, solve)
+        } else if (savedHeatFile != null && savedHeatFile.exists()) {
+            canvas.drawText("MAPA TOPOGRÁFICO DE ELEVACIONES (TIN DELAUNAY)", 30f, plotTop, labelPaint)
+            BitmapFactory.decodeFile(savedHeatFile.absolutePath)?.let { heatBmp ->
+                val dest = Rect(30, (plotTop + 8f).toInt(), 260, (plotTop + 238f).toInt())
+                canvas.drawBitmap(heatBmp, null, dest, null)
+                canvas.drawRect(RectF(dest), cardBorder)
+                heatBmp.recycle()
+            }
+            canvas.drawText("ESQUEMA DE ALTURA Y VOLUMEN", 295f, plotTop, labelPaint)
+            drawSchematicProfile(canvas, RectF(295f, plotTop + 8f, 565f, plotTop + 140f), record)
+        } else {
+            canvas.drawText("ESQUEMA GEOMÉTRICO DE PERFIL Y TALUD", 30f, plotTop, labelPaint)
+            drawSchematicProfile(canvas, RectF(30f, plotTop + 8f, 565f, plotTop + 145f), record)
         }
 
-        // Optional site photo below profile chart
+        // Optional site photo
         val photoFile = record.photoPath?.let { File(it) }
         if (photoFile != null && photoFile.exists()) {
-            val photoBmp = BitmapFactory.decodeFile(photoFile.absolutePath)
-            if (photoBmp != null) {
+            BitmapFactory.decodeFile(photoFile.absolutePath)?.let { photoBmp ->
                 val dest = Rect(295, (plotTop + 152f).toInt(), 565, (plotTop + 312f).toInt())
                 canvas.drawBitmap(photoBmp, null, dest, null)
                 canvas.drawRect(RectF(dest), cardBorder)
@@ -208,7 +248,7 @@ object ReportExporter {
         }
 
         // Notes & footer
-        val notesY = plotTop + 335f
+        val notesY = plotTop + 332f
         if (record.notes.isNotBlank()) {
             canvas.drawText("OBSERVACIONES DE OBRA:", 30f, notesY, labelPaint)
             canvas.drawText(record.notes.take(120), 30f, notesY + 16f, bodyPaint)
@@ -219,7 +259,7 @@ object ReportExporter {
             textSize = 8.5f
         }
         canvas.drawText(
-            "Generado 100% offline con AcopioScan 3D (TIN Delaunay C++20 + Cierre Bowditch + LiteRT). Los valores de peso dependen de la densidad real y humedad del árido.",
+            "Generado 100% offline con AcopioScan 3D (TIN Delaunay C++20 + Cierre Bowditch + LiteRT). Peso calculado con densidad aparente suelta y factor de humedad.",
             30f, 816f, footPaint
         )
 
@@ -227,6 +267,49 @@ object ReportExporter {
         FileOutputStream(outFile).use { doc.writeTo(it) }
         doc.close()
         return outFile
+    }
+
+    private fun drawSchematicProfile(canvas: Canvas, rect: RectF, record: StockpileMeasurementRecord) {
+        val bg = Paint().apply { color = Color.rgb(16, 22, 32) }
+        canvas.drawRoundRect(rect, 6f, 6f, bg)
+
+        val pad = 18f
+        val baseLeft = rect.left + pad
+        val baseRight = rect.right - pad
+        val baseY = rect.bottom - pad
+        val peakY = rect.top + 28f
+        val midX = 0.5f * (baseLeft + baseRight)
+        val crownHalfW = (baseRight - baseLeft) * 0.14f
+
+        val fillPath = Path().apply {
+            moveTo(baseLeft, baseY)
+            lineTo(midX - crownHalfW, peakY)
+            lineTo(midX + crownHalfW, peakY)
+            lineTo(baseRight, baseY)
+            close()
+        }
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(90, 0, 229, 255)
+            style = Paint.Style.FILL
+        }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(255, 179, 0)
+            style = Paint.Style.STROKE
+            strokeWidth = 2.2f
+        }
+        canvas.drawPath(fillPath, fillPaint)
+        canvas.drawPath(fillPath, strokePaint)
+
+        val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 9.5f
+        }
+        canvas.drawText(
+            "H máx: ${"%.2f".format(arLocale, record.maxHeightM)} m   ·   Área base: ${"%.1f".format(arLocale, record.baseAreaM2)} m²   ·   Vol: ${"%.2f".format(arLocale, record.volumeM3)} m³",
+            rect.left + 12f,
+            rect.top + 16f,
+            txt
+        )
     }
 
     private fun drawCrossSectionChart(canvas: Canvas, rect: RectF, solve: VolumeSolveUi) {
@@ -267,20 +350,26 @@ object ReportExporter {
             color = Color.WHITE
             textSize = 9f
         }
-        canvas.drawText("Máx: ${"%.2f".format(solve.maxHeightM)} m", rect.left + 8f, rect.top + 14f, txt)
+        canvas.drawText("Máx: ${"%.2f".format(arLocale, solve.maxHeightM)} m", rect.left + 8f, rect.top + 14f, txt)
     }
 
+    /**
+     * Generates a native Argentina/LATAM Excel CSV:
+     * - UTF-8 BOM (`\uFEFF`) for accents (`m³`, `Árido`)
+     * - Semicolon (`;`) column separator + Comma (`,`) decimal separator (`arLocale`)
+     *   so Spanish/Argentine Excel parses numbers directly without date corruption (`12.10 -> 12-oct`).
+     */
     fun exportHistoryCsv(context: Context, records: List<StockpileMeasurementRecord>): File {
         val reportsDir = File(context.filesDir, "reports").apply { mkdirs() }
         val outFile = File(reportsDir, "AcopioScan_Historial_${fileFmt.format(Date())}.csv")
         val sb = StringBuilder()
-        // UTF-8 BOM + semicolon delimiter so Excel Argentina opens columns directly without encoding issues
         sb.append('\uFEFF')
         sb.appendLine(
-            "Fecha;Acopio;Obra_Sitio;Tipo;Herramienta;Material;Volumen_m3;Vol_Min_m3;Vol_Max_m3;Margen_Pct;Densidad_tn_m3;Factor_Hum_Comp;Peso_Toneladas;Delta_m3;Area_Base_m2;Perimetro_m;Altura_Max_m;Pendiente_Base_Deg;Cobertura_3D_Pct;Error_Bowditch_m;Latitud;Longitud;Notas"
+            "Fecha;Acopio;Obra_Sitio;Tipo;Herramienta;Material;Vol_Suelto_m3;Vol_Banco_m3;Vol_Min_m3;Vol_Max_m3;Margen_Pct;Densidad_Suelta_tn_m3;Factor_Humedad;Factor_Esponjamiento;Peso_Toneladas;Bateas_22m3;Volcadores_8m3;Delta_m3;Area_Base_m2;Perimetro_m;Altura_Max_m;Pendiente_Base_Deg;Cobertura_3D_Pct;Error_Bowditch_m;Latitud;Longitud;Notas"
         )
+        fun num(v: Float, dec: Int = 2): String = "%.${dec}f".format(arLocale, v)
         for (r in records) {
-            fun esc(s: String) = s.replace(";", ",").replace("\n", " ")
+            fun esc(s: String) = s.replace(";", " - ").replace("\n", " ").replace("\r", " ")
             sb.appendLine(
                 listOf(
                     dateFmt.format(Date(r.timestampMs)),
@@ -289,20 +378,25 @@ object ReportExporter {
                     esc(r.stockpileType.displayName),
                     esc(r.toolUsed.title),
                     esc(r.materialName),
-                    "%.2f".format(Locale.US, r.volumeM3),
-                    "%.2f".format(Locale.US, r.volumeMinM3),
-                    "%.2f".format(Locale.US, r.volumeMaxM3),
-                    "%.1f".format(Locale.US, r.uncertaintyPct),
-                    "%.2f".format(Locale.US, r.densityTnPerM3),
-                    "%.2f".format(Locale.US, r.moistureCorrectionFactor),
-                    "%.2f".format(Locale.US, r.weightTons),
-                    r.deltaVolumeM3?.let { "%.2f".format(Locale.US, it) } ?: "",
-                    "%.2f".format(Locale.US, r.baseAreaM2),
-                    "%.2f".format(Locale.US, r.perimeterM),
-                    "%.2f".format(Locale.US, r.maxHeightM),
-                    "%.1f".format(Locale.US, r.baseSlopeDeg),
-                    "%.0f".format(Locale.US, r.coveragePct),
-                    "%.2f".format(Locale.US, r.closureDriftM),
+                    num(r.volumeM3),
+                    num(r.bankVolumeM3),
+                    num(r.volumeMinM3),
+                    num(r.volumeMaxM3),
+                    num(r.uncertaintyPct, 1),
+                    num(r.densityTnPerM3),
+                    num(r.moistureCorrectionFactor),
+                    num(r.bulkingFactor),
+                    num(r.weightTons),
+                    num(r.bateas22m3, 1),
+                    num(r.trucks8m3, 1),
+                    r.deltaVolumeM3?.let { num(it) } ?: "",
+                    num(r.baseAreaM2),
+                    num(r.perimeterM),
+                    num(r.maxHeightM),
+                    num(r.baseSlopeDeg, 1),
+                    num(r.coveragePct, 0),
+                    num(r.closureDriftM),
+                    // Keep GPS coordinates in standard dot format so Google Maps copy-paste works
                     r.latitude?.let { "%.6f".format(Locale.US, it) } ?: "",
                     r.longitude?.let { "%.6f".format(Locale.US, it) } ?: "",
                     esc(r.notes),

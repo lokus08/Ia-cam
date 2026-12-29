@@ -8,8 +8,8 @@ namespace acopio::geom {
 
 struct BunkerDefinition {
     int wall_count{3};        // 1 = back wall only, 2 = L-corner (back + left), 3 = U-bunker (back + left + right)
-    double width_m{5.0};      // X axis [0 .. width_m]
-    double depth_m{6.0};      // Y axis [0 = front opening .. depth_m = back wall]
+    double width_m{5.0};      // X axis [0 = left .. width_m = right]
+    double depth_m{6.0};      // Y axis [0 = back wall .. depth_m = front opening]
     double wall_height_m{2.5};
     double repose_angle_deg{36.0};
 };
@@ -44,7 +44,7 @@ public:
 
     /**
      * Solves exact bunker volume from 3D points expressed in the bunker's local coordinate frame:
-     *   x in [0, width_m], y in [0 = front, depth_m = back wall], z = height above bunker floor.
+     *   x in [0, width_m], y in [0 = back wall, depth_m = front opening], z = height above floor.
      */
     static VolumeSolveResult SolveFromLocalPointCloud(
         const BunkerDefinition& def,

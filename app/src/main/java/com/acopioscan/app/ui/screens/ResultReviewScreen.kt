@@ -40,12 +40,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -86,6 +86,7 @@ fun ResultReviewScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val sessionTimestampMs = remember { System.currentTimeMillis() }
     var viewTab by remember { mutableIntStateOf(0) } // 0 = 3D TIN, 1 = Heatmap, 2 = Perfil
     var title by remember { mutableStateOf(pending.defaultTitle) }
     var siteName by remember { mutableStateOf(pending.defaultSite) }
@@ -94,24 +95,40 @@ fun ResultReviewScreen(
     val initialMat = remember(materials, pending.suggestedMaterialName) {
         materials.firstOrNull { it.name.equals(pending.suggestedMaterialName, ignoreCase = true) }
             ?: materials.firstOrNull()
-            ?: AggregateMaterial(1L, "Arena gruesa / húmeda", 1.65f, 38f)
+            ?: AggregateMaterial(1L, "Arena gruesa / húmeda", 1.65f, 38f, 1.0f)
     }
     var selectedMat by remember { mutableStateOf(initialMat) }
     var matDropdownOpen by remember { mutableStateOf(false) }
-    var moistureFactor by remember { mutableFloatStateOf(initialMat.defaultBulkingFactor) }
-    var savedRecord by remember { mutableStateOf<StockpileMeasurementRecord?>(null) }
+
+    // Separated civil-engineering factors:
+    // 1. moistureFactor (default 1.00x): adjusts weight for wet aggregate / settling above loose bulk density
+    // 2. bulkingFactor (default material's swell factor >= 1.00x): converts loose volume -> bank/compacted volume
+    var moistureFactor by remember { mutableFloatStateOf(1.00f) }
+    var bulkingFactor by remember { mutableFloatStateOf(initialMat.defaultBulkingFactor.coerceAtLeast(1.0f)) }
+
+    var savedRecordId by remember { mutableLongStateOf(0L) }
+    var cachedHeatmapPath by remember { mutableStateOf<String?>(null) }
     var statusFeedback by remember { mutableStateOf<String?>(null) }
 
     val solve = pending.solve
     val weightTons = solve.volumeM3 * selectedMat.densityTnPerM3 * moistureFactor
-    val previousVol = remember(pending.bunkerBoxId, title) {
-        db.findPreviousVolume(pending.bunkerBoxId, title)
+    val bankVolM3 = solve.volumeM3 / bulkingFactor.coerceAtLeast(0.5f)
+    val bateas22 = solve.volumeM3 / 22.0f
+    val trucks8 = solve.volumeM3 / 8.0f
+
+    // Query previous volume BEFORE first upsert so editing & re-saving doesn't compare against itself
+    val previousVol = remember(pending.bunkerBoxId, pending.defaultTitle) {
+        db.findPreviousVolume(pending.bunkerBoxId, pending.defaultTitle)
     }
 
-    fun buildCurrentRecord(): StockpileMeasurementRecord {
+    fun persistCurrentRecord(): StockpileMeasurementRecord {
+        if (cachedHeatmapPath == null && solve.valid && solve.triangleCount > 0) {
+            cachedHeatmapPath = ReportExporter.saveHeatmapSnapshotPng(context, solve, sessionTimestampMs)
+        }
         val gps = OfflineLocationHelper.getLastKnownGps(context)
-        return StockpileMeasurementRecord(
-            timestampMs = System.currentTimeMillis(),
+        val draft = StockpileMeasurementRecord(
+            id = savedRecordId,
+            timestampMs = sessionTimestampMs,
             title = title.ifBlank { "Acopio sin nombre" },
             siteName = siteName.ifBlank { "Obra / Playón" },
             bunkerBoxId = pending.bunkerBoxId,
@@ -120,6 +137,7 @@ fun ResultReviewScreen(
             materialName = selectedMat.name,
             densityTnPerM3 = selectedMat.densityTnPerM3,
             moistureCorrectionFactor = moistureFactor,
+            bulkingFactor = bulkingFactor,
             volumeM3 = solve.volumeM3,
             volumeMinM3 = solve.volumeMinM3,
             volumeMaxM3 = solve.volumeMaxM3,
@@ -134,10 +152,14 @@ fun ResultReviewScreen(
             latitude = gps?.first,
             longitude = gps?.second,
             photoPath = pending.photoPath,
+            heatmapPath = cachedHeatmapPath,
             notes = notes,
             deviceSummary = pending.deviceSummary,
             previousVolumeM3 = previousVol,
         )
+        val id = db.upsertMeasurement(draft)
+        savedRecordId = id
+        return draft.copy(id = id)
     }
 
     Column(
@@ -148,7 +170,6 @@ fun ResultReviewScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Top header bar
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver")
@@ -163,7 +184,7 @@ fun ResultReviewScreen(
             }
         }
 
-        // Primary Volume & Tonnage KPI card
+        // Primary Volume, Bank Volume, Truck Loads & Tonnage KPI card
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(16.dp),
@@ -177,7 +198,7 @@ fun ResultReviewScreen(
                 ) {
                     Column {
                         Text(
-                            "VOLUMEN CALCULADO",
+                            "VOLUMEN SUELTO (ACOPIO)",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -208,11 +229,29 @@ fun ResultReviewScreen(
                             color = MaterialTheme.colorScheme.secondary,
                         )
                         Text(
-                            "${"%.2f".format(selectedMat.densityTnPerM3)} tn/m³ × ${"%.2f".format(moistureFactor)}",
+                            "${"%.2f".format(selectedMat.densityTnPerM3)} tn/m³ × hum ${"%.2f".format(moistureFactor)}",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        "Vol. en banco (esp. ${"%.2f".format(bulkingFactor)}×): ${"%.2f".format(bankVolM3)} m³",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        "≈ ${"%.1f".format(bateas22)} bateas (22m³) · ${"%.1f".format(trucks8)} volc. (8m³)",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
                 if (previousVol != null) {
@@ -276,7 +315,7 @@ fun ResultReviewScreen(
             MetricChip(Modifier.weight(1f), "Cierre", "${"%.2f".format(solve.closureDriftM)} m")
         }
 
-        // Material selector & moisture/compaction factor
+        // Material selector, moisture weight factor & swell/bulking factor
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(14.dp),
@@ -294,7 +333,7 @@ fun ResultReviewScreen(
                         value = "${selectedMat.name} (${selectedMat.densityTnPerM3} tn/m³)",
                         onValueChange = {},
                         readOnly = true,
-                        label = { Text("Árido / Material (editable)") },
+                        label = { Text("Árido / Material (densidad aparente suelta)") },
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = matDropdownOpen) },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -306,10 +345,13 @@ fun ResultReviewScreen(
                     ) {
                         materials.forEach { m ->
                             DropdownMenuItem(
-                                text = { Text("${m.name} — ${m.densityTnPerM3} tn/m³ (reposo ${m.reposeAngleDeg.toInt()}°)") },
+                                text = {
+                                    Text("${m.name} — ${m.densityTnPerM3} tn/m³ · esp. ${"%.2f".format(m.defaultBulkingFactor)}×")
+                                },
                                 onClick = {
                                     selectedMat = m
-                                    moistureFactor = m.defaultBulkingFactor
+                                    moistureFactor = 1.00f
+                                    bulkingFactor = m.defaultBulkingFactor.coerceAtLeast(1.0f)
                                     matDropdownOpen = false
                                 }
                             )
@@ -322,13 +364,28 @@ fun ResultReviewScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text("Factor humedad / esponjamiento", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Factor humedad / asentamiento (peso tn)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                         Text("${"%.2f".format(moistureFactor)}×", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                     }
                     Slider(
                         value = moistureFactor,
                         onValueChange = { moistureFactor = it },
-                        valueRange = 0.80f..1.35f,
+                        valueRange = 0.85f..1.25f,
+                    )
+                }
+
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Factor esponjamiento (suelto ÷ banco)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("${"%.2f".format(bulkingFactor)}×", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
+                    }
+                    Slider(
+                        value = bulkingFactor,
+                        onValueChange = { bulkingFactor = it },
+                        valueRange = 1.00f..1.45f,
                     )
                 }
 
@@ -365,13 +422,11 @@ fun ResultReviewScreen(
             )
         }
 
-        // Action buttons: Save + PDF WhatsApp + CSV
+        // Action buttons: Upsert (never duplicates) + PDF WhatsApp + CSV Excel
         Button(
             onClick = {
-                val rec = buildCurrentRecord()
-                val newId = db.insertMeasurement(rec)
-                savedRecord = rec.copy(id = newId)
-                statusFeedback = "Medición guardada offline en el historial (#$newId)."
+                val rec = persistCurrentRecord()
+                statusFeedback = "Medición guardada offline (#${rec.id})."
                 onSavedAndClose()
             },
             modifier = Modifier.fillMaxWidth().height(52.dp),
@@ -388,12 +443,9 @@ fun ResultReviewScreen(
         ) {
             OutlinedButton(
                 onClick = {
-                    val rec = savedRecord ?: buildCurrentRecord().also {
-                        val id = db.insertMeasurement(it)
-                        savedRecord = it.copy(id = id)
-                    }
+                    val rec = persistCurrentRecord()
                     val pdf = ReportExporter.generatePdfReport(context, rec, solve)
-                    statusFeedback = "PDF generado: ${pdf.name}"
+                    statusFeedback = "PDF generado (#${rec.id}): ${pdf.name}"
                     ReportExporter.shareFile(context, pdf, "application/pdf", "Compartir Certificado PDF")
                 },
                 modifier = Modifier.weight(1f).height(48.dp),
@@ -405,12 +457,9 @@ fun ResultReviewScreen(
             }
             OutlinedButton(
                 onClick = {
-                    val rec = savedRecord ?: buildCurrentRecord().also {
-                        val id = db.insertMeasurement(it)
-                        savedRecord = it.copy(id = id)
-                    }
+                    val rec = persistCurrentRecord()
                     val csv = ReportExporter.exportHistoryCsv(context, listOf(rec))
-                    statusFeedback = "CSV generado: ${csv.name}"
+                    statusFeedback = "CSV generado (#${rec.id}): ${csv.name}"
                     ReportExporter.shareFile(context, csv, "text/csv", "Compartir CSV Excel")
                 },
                 modifier = Modifier.weight(1f).height(48.dp),

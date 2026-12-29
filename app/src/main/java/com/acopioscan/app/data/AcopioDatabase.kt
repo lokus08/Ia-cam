@@ -57,6 +57,7 @@ class AcopioDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                 material_name TEXT NOT NULL,
                 density REAL NOT NULL,
                 moisture_factor REAL NOT NULL DEFAULT 1.0,
+                bulking_factor REAL NOT NULL DEFAULT 1.0,
                 volume_m3 REAL NOT NULL,
                 volume_min_m3 REAL NOT NULL,
                 volume_max_m3 REAL NOT NULL,
@@ -71,6 +72,7 @@ class AcopioDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                 latitude REAL,
                 longitude REAL,
                 photo_path TEXT,
+                heatmap_path TEXT,
                 notes TEXT NOT NULL DEFAULT '',
                 device_summary TEXT NOT NULL DEFAULT ''
             )
@@ -82,7 +84,10 @@ class AcopioDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Non-destructive future migrations
+        if (oldVersion < 2) {
+            runCatching { db.execSQL("ALTER TABLE measurements ADD COLUMN bulking_factor REAL NOT NULL DEFAULT 1.0") }
+            runCatching { db.execSQL("ALTER TABLE measurements ADD COLUMN heatmap_path TEXT") }
+        }
     }
 
     private fun seedDefaultMaterials(db: SQLiteDatabase) {
@@ -246,7 +251,7 @@ class AcopioDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         }
     }
 
-    fun insertMeasurement(rec: StockpileMeasurementRecord): Long {
+    fun upsertMeasurement(rec: StockpileMeasurementRecord): Long {
         val cv = ContentValues().apply {
             put("timestamp_ms", rec.timestampMs)
             put("title", rec.title.trim())
@@ -257,6 +262,7 @@ class AcopioDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             put("material_name", rec.materialName)
             put("density", rec.densityTnPerM3)
             put("moisture_factor", rec.moistureCorrectionFactor)
+            put("bulking_factor", rec.bulkingFactor)
             put("volume_m3", rec.volumeM3)
             put("volume_min_m3", rec.volumeMinM3)
             put("volume_max_m3", rec.volumeMaxM3)
@@ -271,21 +277,29 @@ class AcopioDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             if (rec.latitude != null) put("latitude", rec.latitude) else putNull("latitude")
             if (rec.longitude != null) put("longitude", rec.longitude) else putNull("longitude")
             if (rec.photoPath != null) put("photo_path", rec.photoPath) else putNull("photo_path")
+            if (rec.heatmapPath != null) put("heatmap_path", rec.heatmapPath) else putNull("heatmap_path")
             put("notes", rec.notes)
             put("device_summary", rec.deviceSummary)
         }
-        return writableDatabase.insert("measurements", null, cv)
+        return if (rec.id > 0L) {
+            writableDatabase.update("measurements", cv, "id = ?", arrayOf(rec.id.toString()))
+            rec.id
+        } else {
+            writableDatabase.insert("measurements", null, cv)
+        }
     }
+
+    fun insertMeasurement(rec: StockpileMeasurementRecord): Long = upsertMeasurement(rec)
 
     fun listMeasurements(limit: Int = 100): List<StockpileMeasurementRecord> {
         val raw = mutableListOf<StockpileMeasurementRecord>()
         readableDatabase.rawQuery(
             """
             SELECT id, timestamp_ms, title, site_name, bunker_box_id, stockpile_type, tool_used,
-                   material_name, density, moisture_factor, volume_m3, volume_min_m3, volume_max_m3,
-                   uncertainty_pct, weight_tons, base_area_m2, perimeter_m, max_height_m,
-                   coverage_pct, closure_drift_m, base_slope_deg, latitude, longitude,
-                   photo_path, notes, device_summary
+                   material_name, density, moisture_factor, bulking_factor, volume_m3, volume_min_m3,
+                   volume_max_m3, uncertainty_pct, weight_tons, base_area_m2, perimeter_m,
+                   max_height_m, coverage_pct, closure_drift_m, base_slope_deg, latitude, longitude,
+                   photo_path, heatmap_path, notes, device_summary
             FROM measurements ORDER BY timestamp_ms DESC LIMIT ?
             """.trimIndent(),
             arrayOf(limit.toString())
@@ -303,22 +317,24 @@ class AcopioDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                         materialName = c.getString(7),
                         densityTnPerM3 = c.getFloat(8),
                         moistureCorrectionFactor = c.getFloat(9),
-                        volumeM3 = c.getFloat(10),
-                        volumeMinM3 = c.getFloat(11),
-                        volumeMaxM3 = c.getFloat(12),
-                        uncertaintyPct = c.getFloat(13),
-                        weightTons = c.getFloat(14),
-                        baseAreaM2 = c.getFloat(15),
-                        perimeterM = c.getFloat(16),
-                        maxHeightM = c.getFloat(17),
-                        coveragePct = c.getFloat(18),
-                        closureDriftM = c.getFloat(19),
-                        baseSlopeDeg = c.getFloat(20),
-                        latitude = if (c.isNull(21)) null else c.getDouble(21),
-                        longitude = if (c.isNull(22)) null else c.getDouble(22),
-                        photoPath = if (c.isNull(23)) null else c.getString(23),
-                        notes = c.getString(24),
-                        deviceSummary = c.getString(25),
+                        bulkingFactor = if (c.isNull(10)) 1.0f else c.getFloat(10),
+                        volumeM3 = c.getFloat(11),
+                        volumeMinM3 = c.getFloat(12),
+                        volumeMaxM3 = c.getFloat(13),
+                        uncertaintyPct = c.getFloat(14),
+                        weightTons = c.getFloat(15),
+                        baseAreaM2 = c.getFloat(16),
+                        perimeterM = c.getFloat(17),
+                        maxHeightM = c.getFloat(18),
+                        coveragePct = c.getFloat(19),
+                        closureDriftM = c.getFloat(20),
+                        baseSlopeDeg = c.getFloat(21),
+                        latitude = if (c.isNull(22)) null else c.getDouble(22),
+                        longitude = if (c.isNull(23)) null else c.getDouble(23),
+                        photoPath = if (c.isNull(24)) null else c.getString(24),
+                        heatmapPath = if (c.isNull(25)) null else c.getString(25),
+                        notes = c.getString(26),
+                        deviceSummary = c.getString(27),
                     )
                 )
             }
@@ -339,6 +355,6 @@ class AcopioDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
 
     companion object {
         private const val DB_NAME = "acopioscan_3d.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 }
