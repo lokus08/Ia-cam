@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ia_cam/core/math/signal_processing.dart';
 import 'package:ia_cam/data/models/face_frame_analysis.dart';
 import 'package:ia_cam/data/models/stress_metrics.dart';
+import 'package:ia_cam/presentation/widgets/face_overlay_painter.dart';
 import 'package:ia_cam/services/rppg_estimator.dart';
 import 'package:ia_cam/services/session_export_service.dart';
 import 'package:ia_cam/services/spanish_stt_service.dart';
@@ -203,6 +204,122 @@ void main() {
       );
       expect(csvStr, contains('Pregunta clave 1'));
       expect(csvStr, contains('tension_index'));
+    });
+
+    test('reposo basal nunca queda clavado en 0 y micro-expresiones sutiles con Mic OFF elevan tensión', () {
+      final analyzer = StressAnalyzerService(calibrationDurationSec: 2.0);
+      final start = DateTime(2026, 12, 29, 12, 0, 0);
+
+      DetectedFaceFrame makeFace(Map<String, double> blendshapes, {double yaw = 0}) {
+        return DetectedFaceFrame(
+          imageSize: const Size(720, 1280),
+          boundingBox: const Rect.fromLTWH(180, 320, 300, 340),
+          confidence: 0.99,
+          meshPoints: const <Offset>[],
+          leftEyeContour: _syntheticEyeContour(opennessPx: 6.5),
+          rightEyeContour: _syntheticEyeContour(opennessPx: 6.5),
+          upperLipContour: const <Offset>[],
+          lowerLipContour: const <Offset>[],
+          faceOvalContour: const <Offset>[],
+          fiveLandmarks: const <Offset>[],
+          leftIrisCenter: const Offset(270, 420),
+          rightIrisCenter: const Offset(390, 420),
+          yawDeg: yaw,
+          pitchDeg: 0,
+          rollDeg: 0,
+          blendshapes: blendshapes,
+          isFrontCamera: true,
+        );
+      }
+
+      // 1) Calibración en reposo natural (valores típicos MediaPipe V2)
+      analyzer.startBaselineCalibration();
+      for (var i = 0; i < 25; i++) {
+        analyzer.processFrame(
+          face: makeFace(const <String, double>{
+            'mouthPressLeft': 0.06,
+            'mouthPressRight': 0.06,
+            'browDownLeft': 0.04,
+            'browDownRight': 0.04,
+            'eyeLookOutLeft': 0.05,
+            'eyeLookOutRight': 0.05,
+          }),
+          nowOverride: start.add(Duration(milliseconds: i * 100)),
+        );
+      }
+      expect(analyzer.baseline, isNotNull);
+      final basalScore = analyzer.latest.tensionIndex;
+      expect(basalScore, greaterThanOrEqualTo(12.0));
+      expect(basalScore, lessThanOrEqualTo(32.0));
+
+      // 2) Micro-expresión sutil con Mic OFF y sin rPPG listo aún
+      for (var i = 25; i < 45; i++) {
+        analyzer.processFrame(
+          face: makeFace(const <String, double>{
+            'mouthPressLeft': 0.30,
+            'mouthPressRight': 0.30,
+            'browDownLeft': 0.26,
+            'browDownRight': 0.26,
+            'eyeLookOutLeft': 0.35,
+            'eyeLookOutRight': 0.35,
+          }),
+          nowOverride: start.add(Duration(milliseconds: i * 100)),
+        );
+      }
+      final subtleScore = analyzer.latest.tensionIndex;
+      expect(subtleScore, greaterThanOrEqualTo(42.0));
+      expect(subtleScore, greaterThan(basalScore + 20.0));
+    });
+  });
+
+  group('FaceOverlayPainter proyección uniforme BoxFit.cover', () {
+    test('preserva relación de aspecto 1:1 de una caja facial en viewports 3:4 y 16:11', () {
+      const imageSize = Size(720, 1280);
+      const squareFace = Rect.fromLTWH(210, 490, 300, 300);
+
+      for (final viewport in const <Size>[
+        Size(360, 480), // 3:4 (Biometría)
+        Size(440, 302.5), // 16:11 (recorte apaisado)
+        Size(400, 380.95), // 1.05 (Estrés & rPPG)
+      ]) {
+        final mapped = FaceOverlayPainter.mapImageRectToCanvas(
+          rect: squareFace,
+          imageSize: imageSize,
+          canvasSize: viewport,
+          mirrorHorizontally: true,
+        );
+        // Cero compresión vertical: un cuadrado en la imagen sigue siendo exactamente cuadrado
+        expect(mapped.width / mapped.height, closeTo(1.0, 1e-6));
+
+        // El centro de la imagen (360, 640) siempre cae en el centro exacto del viewport
+        final center = FaceOverlayPainter.mapImagePointToCanvas(
+          point: const Offset(360, 640),
+          imageSize: imageSize,
+          canvasSize: viewport,
+          mirrorHorizontally: true,
+        );
+        expect(center.dx, closeTo(viewport.width * 0.5, 1e-6));
+        expect(center.dy, closeTo(viewport.height * 0.5, 1e-6));
+      }
+    });
+
+    test('espeja horizontalmente los puntos solo cuando mirrorHorizontally es true', () {
+      const imageSize = Size(720, 1280);
+      const canvasSize = Size(720, 1280);
+      final mirrored = FaceOverlayPainter.mapImagePointToCanvas(
+        point: const Offset(200, 500),
+        imageSize: imageSize,
+        canvasSize: canvasSize,
+        mirrorHorizontally: true,
+      );
+      final normal = FaceOverlayPainter.mapImagePointToCanvas(
+        point: const Offset(200, 500),
+        imageSize: imageSize,
+        canvasSize: canvasSize,
+        mirrorHorizontally: false,
+      );
+      expect(mirrored, const Offset(520, 500));
+      expect(normal, const Offset(200, 500));
     });
   });
 }

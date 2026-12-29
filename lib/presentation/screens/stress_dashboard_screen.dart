@@ -150,7 +150,7 @@ class _StressDashboardScreenState extends State<StressDashboardScreen> {
           onToggleCamera: widget.onToggleCamera,
           onSelectZoom: widget.onSelectZoom,
           onToggleAeAfLock: widget.onToggleAeAfLock,
-          aspectRatio: 16 / 11,
+          aspectRatio: 1.05,
         ),
         const SizedBox(height: 10),
 

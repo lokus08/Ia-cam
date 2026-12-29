@@ -182,25 +182,45 @@ class _BiometricScreenState extends State<BiometricScreen> {
         Row(
           children: [
             Expanded(
+              flex: 11,
               child: FilledButton.icon(
                 onPressed: widget.inferenceEngine.isReady ? _openEnrollDialog : null,
-                icon: const Icon(Icons.person_add_alt_1_rounded),
-                label: const Text('Registrar Rostro'),
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                ),
+                icon: const Icon(Icons.person_add_alt_1_rounded, size: 18),
+                label: const Text(
+                  'Registrar Rostro',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
             ),
-            const SizedBox(width: 10),
-            OutlinedButton.icon(
-              onPressed: () {
-                widget.authService.resetLivenessSession();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Sesión de desafío anti-spoofing reiniciada.'),
-                    duration: Duration(seconds: 2),
-                  ),
-                );
-              },
-              icon: const Icon(Icons.refresh_rounded, size: 18),
-              label: const Text('Reiniciar Liveness'),
+            const SizedBox(width: 8),
+            Expanded(
+              flex: 10,
+              child: OutlinedButton.icon(
+                onPressed: () {
+                  widget.authService.resetLivenessSession();
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Sesión de desafío anti-spoofing reiniciada.'),
+                      duration: Duration(seconds: 2),
+                    ),
+                  );
+                },
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                ),
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text(
+                  'Reset Liveness',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ),
           ],
         ),

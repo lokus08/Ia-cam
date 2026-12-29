@@ -226,47 +226,74 @@ void _isolateEntryPoint(SendPort mainSendPort) {
       final pitchDeg = message['pitchDeg'] as double;
       final extractTensors = message['extractBiometricTensors'] as bool;
 
-      final RgbFrame rgbFrame;
-      if (isBgra || planes.length == 1) {
-        rgbFrame = ImagePreprocessing.convertBgra8888ToRgb(
-          width: width,
-          height: height,
-          bgraBytes: planes[0],
-          bytesPerRow: rowStrides[0],
-          rotationDeg: rotationDeg,
-        );
-      } else {
-        final uPlane = planes[1];
-        final vPlane = planes.length >= 3 ? planes[2] : planes[1];
-        final uvRowStride = rowStrides.length > 1 ? rowStrides[1] : width;
-        final uvPixelStride = pixelStrides.length > 1 ? pixelStrides[1] : 1;
-        rgbFrame = ImagePreprocessing.convertYuv420ToRgb(
-          width: width,
-          height: height,
-          yBytes: planes[0],
-          yRowStride: rowStrides[0],
-          uBytes: uPlane,
-          vBytes: vPlane,
-          uvRowStride: uvRowStride,
-          uvPixelStride: uvPixelStride,
-          rotationDeg: rotationDeg,
-        );
-      }
-
-      final quality = ImagePreprocessing.evaluateFaceQuality(
-        frame: rgbFrame,
-        faceBox: faceBox,
-        yawDeg: yawDeg,
-        pitchDeg: pitchDeg,
-      );
-      final skinRoi = ImagePreprocessing.extractSkinRoiRgb(
-        frame: rgbFrame,
-        faceBox: faceBox,
-      );
-
+      final FaceQualityReport quality;
+      final SkinRoiRgbSample skinRoi;
       Float32List? miniFasNet;
       Float32List? mobileFaceNet;
-      if (extractTensors) {
+
+      if (!extractTensors) {
+        // Ruta rápida (~90× menos píxeles): muestrea directamente las sub-ROIs rPPG
+        // y grilla de calidad 48x48 sobre YUV420/BGRA sin decodificar el frame completo.
+        quality = ImagePreprocessing.evaluateFaceQualityFromPlanes(
+          rawWidth: width,
+          rawHeight: height,
+          rotationDeg: rotationDeg,
+          isBgra: isBgra,
+          planes: planes,
+          rowStrides: rowStrides,
+          pixelStrides: pixelStrides,
+          faceBox: faceBox,
+          yawDeg: yawDeg,
+          pitchDeg: pitchDeg,
+        );
+        skinRoi = ImagePreprocessing.extractSkinRoiRgbFromPlanes(
+          rawWidth: width,
+          rawHeight: height,
+          rotationDeg: rotationDeg,
+          isBgra: isBgra,
+          planes: planes,
+          rowStrides: rowStrides,
+          pixelStrides: pixelStrides,
+          faceBox: faceBox,
+        );
+      } else {
+        final RgbFrame rgbFrame;
+        if (isBgra || planes.length == 1) {
+          rgbFrame = ImagePreprocessing.convertBgra8888ToRgb(
+            width: width,
+            height: height,
+            bgraBytes: planes[0],
+            bytesPerRow: rowStrides[0],
+            rotationDeg: rotationDeg,
+          );
+        } else {
+          final uPlane = planes[1];
+          final vPlane = planes.length >= 3 ? planes[2] : planes[1];
+          final uvRowStride = rowStrides.length > 1 ? rowStrides[1] : width;
+          final uvPixelStride = pixelStrides.length > 1 ? pixelStrides[1] : 1;
+          rgbFrame = ImagePreprocessing.convertYuv420ToRgb(
+            width: width,
+            height: height,
+            yBytes: planes[0],
+            yRowStride: rowStrides[0],
+            uBytes: uPlane,
+            vBytes: vPlane,
+            uvRowStride: uvRowStride,
+            uvPixelStride: uvPixelStride,
+            rotationDeg: rotationDeg,
+          );
+        }
+
+        quality = ImagePreprocessing.evaluateFaceQuality(
+          frame: rgbFrame,
+          faceBox: faceBox,
+          yawDeg: yawDeg,
+          pitchDeg: pitchDeg,
+        );
+        skinRoi = ImagePreprocessing.extractSkinRoiRgb(
+          frame: rgbFrame,
+          faceBox: faceBox,
+        );
         miniFasNet = ImagePreprocessing.prepareMiniFasNetTensor(
           frame: rgbFrame,
           faceBox: faceBox,

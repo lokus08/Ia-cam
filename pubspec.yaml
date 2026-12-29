@@ -1,7 +1,7 @@
 name: ia_cam
 description: "IA-Cam: Offline on-device facial biometrics with anti-spoofing and cognitive load/rPPG + Spanish STT analytics optimized for Samsung Galaxy S25 Ultra"
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: ^3.14.0

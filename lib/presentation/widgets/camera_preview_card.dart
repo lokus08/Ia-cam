@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:camera/camera.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -37,6 +39,17 @@ class CameraPreviewCard extends StatelessWidget {
     final controller = cameraService.controller;
     final initialized = controller != null && controller.value.isInitialized;
     final isFront = cameraService.isFrontCamera;
+    final isPortrait = MediaQuery.orientationOf(context) == Orientation.portrait;
+
+    double previewW = 720;
+    double previewH = 1280;
+    if (initialized && controller.value.previewSize != null) {
+      final raw = controller.value.previewSize!;
+      final longSide = math.max(raw.width, raw.height);
+      final shortSide = math.min(raw.width, raw.height);
+      previewW = isPortrait ? shortSide : longSide;
+      previewH = isPortrait ? longSide : shortSide;
+    }
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(18),
@@ -50,10 +63,28 @@ class CameraPreviewCard extends StatelessWidget {
               if (initialized)
                 FittedBox(
                   fit: BoxFit.cover,
+                  clipBehavior: Clip.hardEdge,
                   child: SizedBox(
-                    width: controller.value.previewSize?.height ?? 720,
-                    height: controller.value.previewSize?.width ?? 1280,
-                    child: CameraPreview(controller),
+                    width: previewW,
+                    height: previewH,
+                    // Montar el overlay dentro de CameraPreview.child garantiza que
+                    // video y máscara compartan exactamente la misma transformación
+                    // de escala y recorte centrado (cero desalineación vertical).
+                    child: CameraPreview(
+                      controller,
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          painter: FaceOverlayPainter(
+                            face: face,
+                            mirrorHorizontally: isFront,
+                            liveness: liveness,
+                            showMesh: showMesh,
+                            showRppgRois: showRppgRois,
+                            drawCenterGuideWhenEmpty: false,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 )
               else
@@ -71,20 +102,19 @@ class CameraPreviewCard extends StatelessWidget {
                   ),
                 ),
 
-              // Overlay de malla 468, iris y sub-ROIs rPPG aislado en RepaintBoundary
-              Positioned.fill(
-                child: RepaintBoundary(
-                  child: CustomPaint(
-                    painter: FaceOverlayPainter(
-                      face: face,
-                      mirrorHorizontally: isFront,
-                      liveness: liveness,
-                      showMesh: showMesh,
-                      showRppgRois: showRppgRois,
+              // Guía ovalada centrada en el viewport visible solo cuando no hay rostro
+              if (initialized && face == null)
+                const Positioned.fill(
+                  child: IgnorePointer(
+                    child: CustomPaint(
+                      painter: FaceOverlayPainter(
+                        face: null,
+                        mirrorHorizontally: false,
+                        drawCenterGuideWhenEmpty: true,
+                      ),
                     ),
                   ),
                 ),
-              ),
 
               // Barra superior: FPS, lente activo y botón AE/AF Lock
               Positioned(

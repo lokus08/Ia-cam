@@ -139,5 +139,94 @@ void main() {
       expect(good.passed, isTrue);
       expect(good.blurVariance, greaterThan(ModelConstants.minBlurLaplacianVariance));
     });
+
+    test('evaluateFaceQualityFromPlanes y extractSkinRoiRgbFromPlanes coinciden exactamente con conversión YUV420 completa en 0°/90°/180°/270°', () {
+      const rawW = 96;
+      const rawH = 64;
+      final yPlane = Uint8List(rawW * rawH);
+      final uPlane = Uint8List((rawW ~/ 2) * (rawH ~/ 2));
+      final vPlane = Uint8List((rawW ~/ 2) * (rawH ~/ 2));
+
+      // Gradiente espacial tipo piel con textura para validar inversión de coordenadas
+      for (var y = 0; y < rawH; y++) {
+        for (var x = 0; x < rawW; x++) {
+          yPlane[y * rawW + x] = (120 + ((x * 3 + y * 5) % 60)).clamp(0, 255);
+        }
+      }
+      for (var cy = 0; cy < rawH ~/ 2; cy++) {
+        for (var cx = 0; cx < rawW ~/ 2; cx++) {
+          final idx = cy * (rawW ~/ 2) + cx;
+          uPlane[idx] = (102 + (cx % 12)).clamp(0, 255);
+          vPlane[idx] = (146 + (cy % 14)).clamp(0, 255);
+        }
+      }
+
+      for (final rot in const <int>[0, 90, 180, 270]) {
+        final fullRgb = ImagePreprocessing.convertYuv420ToRgb(
+          width: rawW,
+          height: rawH,
+          yBytes: yPlane,
+          yRowStride: rawW,
+          uBytes: uPlane,
+          vBytes: vPlane,
+          uvRowStride: rawW ~/ 2,
+          uvPixelStride: 1,
+          rotationDeg: rot,
+        );
+        final faceBox = Rect.fromLTWH(
+          fullRgb.width * 0.2,
+          fullRgb.height * 0.15,
+          fullRgb.width * 0.6,
+          fullRgb.height * 0.7,
+        );
+
+        final fullQuality = ImagePreprocessing.evaluateFaceQuality(
+          frame: fullRgb,
+          faceBox: faceBox,
+          yawDeg: 3.0,
+          pitchDeg: -2.0,
+        );
+        final fastQuality = ImagePreprocessing.evaluateFaceQualityFromPlanes(
+          rawWidth: rawW,
+          rawHeight: rawH,
+          rotationDeg: rot,
+          isBgra: false,
+          planes: <Uint8List>[yPlane, uPlane, vPlane],
+          rowStrides: <int>[rawW, rawW ~/ 2, rawW ~/ 2],
+          pixelStrides: const <int>[1, 1, 1],
+          faceBox: faceBox,
+          yawDeg: 3.0,
+          pitchDeg: -2.0,
+        );
+
+        expect(fastQuality.meanLuminance, closeTo(fullQuality.meanLuminance, 1e-6));
+        expect(fastQuality.blurVariance, closeTo(fullQuality.blurVariance, 1e-5));
+        expect(
+          fastQuality.specularGlareRatio,
+          closeTo(fullQuality.specularGlareRatio, 1e-6),
+        );
+
+        final fullSkin = ImagePreprocessing.extractSkinRoiRgb(
+          frame: fullRgb,
+          faceBox: faceBox,
+        );
+        final fastSkin = ImagePreprocessing.extractSkinRoiRgbFromPlanes(
+          rawWidth: rawW,
+          rawHeight: rawH,
+          rotationDeg: rot,
+          isBgra: false,
+          planes: <Uint8List>[yPlane, uPlane, vPlane],
+          rowStrides: <int>[rawW, rawW ~/ 2, rawW ~/ 2],
+          pixelStrides: const <int>[1, 1, 1],
+          faceBox: faceBox,
+        );
+
+        expect(fastSkin.pixelCount, fullSkin.pixelCount);
+        expect(fastSkin.r, closeTo(fullSkin.r, 1e-6));
+        expect(fastSkin.g, closeTo(fullSkin.g, 1e-6));
+        expect(fastSkin.b, closeTo(fullSkin.b, 1e-6));
+        expect(fastSkin.foreheadRect, fullSkin.foreheadRect);
+      }
+    });
   });
 }

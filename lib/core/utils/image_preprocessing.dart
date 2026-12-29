@@ -559,6 +559,341 @@ abstract final class ImagePreprocessing {
     );
   }
 
+  /// Versión rápida directa sobre planos YUV420/BGRA sin convertir todo el frame
+  /// (evita ~921k conversiones y 2.76 MB por cuadro cuando no se requieren tensores biométricos).
+  static FaceQualityReport evaluateFaceQualityFromPlanes({
+    required int rawWidth,
+    required int rawHeight,
+    required int rotationDeg,
+    required bool isBgra,
+    required List<Uint8List> planes,
+    required List<int> rowStrides,
+    required List<int> pixelStrides,
+    required Rect faceBox,
+    required double yawDeg,
+    required double pitchDeg,
+  }) {
+    final swapDims = rotationDeg == 90 || rotationDeg == 270;
+    final outW = swapDims ? rawHeight : rawWidth;
+    final outH = swapDims ? rawWidth : rawHeight;
+
+    final failures = <String>[];
+    final clamped = Rect.fromLTRB(
+      faceBox.left.clamp(0.0, outW - 1.0),
+      faceBox.top.clamp(0.0, outH - 1.0),
+      faceBox.right.clamp(1.0, outW.toDouble()),
+      faceBox.bottom.clamp(1.0, outH.toDouble()),
+    );
+
+    final faceW = clamped.width;
+    if (faceW < ModelConstants.minFaceWidthPx) {
+      failures.add('Acércate un poco más al lente');
+    }
+    if (yawDeg.abs() > ModelConstants.maxEnrollmentYawDeg) {
+      failures.add('Mira de frente (giro lateral ${yawDeg.abs().toStringAsFixed(0)}°)');
+    }
+    if (pitchDeg.abs() > ModelConstants.maxEnrollmentPitchDeg) {
+      failures.add('Centra la inclinación vertical (${pitchDeg.abs().toStringAsFixed(0)}°)');
+    }
+
+    const grid = 48;
+    final gray = Float32List(grid * grid);
+    var sumLum = 0.0;
+    var specularCount = 0;
+
+    for (var gy = 0; gy < grid; gy++) {
+      final sy = (clamped.top + ((gy + 0.5) / grid) * clamped.height)
+          .round()
+          .clamp(0, outH - 1);
+      for (var gx = 0; gx < grid; gx++) {
+        final sx = (clamped.left + ((gx + 0.5) / grid) * clamped.width)
+            .round()
+            .clamp(0, outW - 1);
+        final rgb = _sampleRotatedPlanesRgb(
+          dx: sx,
+          dy: sy,
+          rawWidth: rawWidth,
+          rawHeight: rawHeight,
+          rotationDeg: rotationDeg,
+          isBgra: isBgra,
+          planes: planes,
+          rowStrides: rowStrides,
+          pixelStrides: pixelStrides,
+        );
+        final r = rgb.$1.toDouble();
+        final g = rgb.$2.toDouble();
+        final b = rgb.$3.toDouble();
+        final lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        gray[gy * grid + gx] = lum;
+        sumLum += lum;
+        if (r > 246 && g > 246 && b > 246) {
+          specularCount++;
+        }
+      }
+    }
+
+    final totalPx = grid * grid;
+    final meanLum = sumLum / totalPx;
+    final specularRatio = specularCount / totalPx;
+
+    var lapSum = 0.0;
+    var lapSqSum = 0.0;
+    var lapCount = 0;
+    for (var y = 1; y < grid - 1; y++) {
+      for (var x = 1; x < grid - 1; x++) {
+        final c = gray[y * grid + x];
+        final lap = gray[(y - 1) * grid + x] +
+            gray[(y + 1) * grid + x] +
+            gray[y * grid + (x - 1)] +
+            gray[y * grid + (x + 1)] -
+            4.0 * c;
+        lapSum += lap;
+        lapSqSum += lap * lap;
+        lapCount++;
+      }
+    }
+    final lapMean = lapCount > 0 ? lapSum / lapCount : 0.0;
+    final blurVar = lapCount > 0 ? (lapSqSum / lapCount) - (lapMean * lapMean) : 0.0;
+
+    if (meanLum < ModelConstants.minMeanLuminance) {
+      failures.add('Poca iluminación en el rostro');
+    } else if (meanLum > ModelConstants.maxMeanLuminance) {
+      failures.add('Exceso de luz / sobreexposición');
+    }
+    if (blurVar < ModelConstants.minBlurLaplacianVariance) {
+      failures.add('Imagen borrosa o en movimiento');
+    }
+
+    return FaceQualityReport(
+      passed: failures.isEmpty,
+      faceWidthPx: faceW,
+      meanLuminance: meanLum,
+      blurVariance: blurVar,
+      specularGlareRatio: specularRatio,
+      yawDeg: yawDeg,
+      pitchDeg: pitchDeg,
+      failureReasons: failures,
+    );
+  }
+
+  /// Extrae medias espaciales RGB de frente y mejillas para rPPG POS directamente
+  /// desde planos YUV420/BGRA rotados sin materializar la imagen RGB completa (~90× menos píxeles).
+  static SkinRoiRgbSample extractSkinRoiRgbFromPlanes({
+    required int rawWidth,
+    required int rawHeight,
+    required int rotationDeg,
+    required bool isBgra,
+    required List<Uint8List> planes,
+    required List<int> rowStrides,
+    required List<int> pixelStrides,
+    required Rect faceBox,
+  }) {
+    final swapDims = rotationDeg == 90 || rotationDeg == 270;
+    final outW = swapDims ? rawHeight : rawWidth;
+    final outH = swapDims ? rawWidth : rawHeight;
+    final fw = faceBox.width;
+    final fh = faceBox.height;
+
+    final forehead = _clampRect(
+      Rect.fromLTWH(
+        faceBox.left + fw * 0.26,
+        faceBox.top + fh * 0.08,
+        fw * 0.48,
+        fh * 0.16,
+      ),
+      outW,
+      outH,
+    );
+    final leftCheek = _clampRect(
+      Rect.fromLTWH(
+        faceBox.left + fw * 0.14,
+        faceBox.top + fh * 0.50,
+        fw * 0.24,
+        fh * 0.20,
+      ),
+      outW,
+      outH,
+    );
+    final rightCheek = _clampRect(
+      Rect.fromLTWH(
+        faceBox.left + fw * 0.62,
+        faceBox.top + fh * 0.50,
+        fw * 0.24,
+        fh * 0.20,
+      ),
+      outW,
+      outH,
+    );
+
+    var sumR = 0.0;
+    var sumG = 0.0;
+    var sumB = 0.0;
+    var skinCount = 0;
+
+    var fallbackR = 0.0;
+    var fallbackG = 0.0;
+    var fallbackB = 0.0;
+    var fallbackCount = 0;
+
+    void accumulate(Rect roi) {
+      final x0 = roi.left.floor().clamp(0, outW - 1);
+      final x1 = roi.right.ceil().clamp(x0 + 1, outW);
+      final y0 = roi.top.floor().clamp(0, outH - 1);
+      final y1 = roi.bottom.ceil().clamp(y0 + 1, outH);
+      for (var y = y0; y < y1; y += 2) {
+        for (var x = x0; x < x1; x += 2) {
+          final rgb = _sampleRotatedPlanesRgb(
+            dx: x,
+            dy: y,
+            rawWidth: rawWidth,
+            rawHeight: rawHeight,
+            rotationDeg: rotationDeg,
+            isBgra: isBgra,
+            planes: planes,
+            rowStrides: rowStrides,
+            pixelStrides: pixelStrides,
+          );
+          final r = rgb.$1.toDouble();
+          final g = rgb.$2.toDouble();
+          final b = rgb.$3.toDouble();
+
+          fallbackR += r;
+          fallbackG += g;
+          fallbackB += b;
+          fallbackCount++;
+
+          final cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+          final cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+          if (cb >= 75 && cb <= 135 && cr >= 130 && cr <= 180) {
+            sumR += r;
+            sumG += g;
+            sumB += b;
+            skinCount++;
+          }
+        }
+      }
+    }
+
+    accumulate(forehead);
+    accumulate(leftCheek);
+    accumulate(rightCheek);
+
+    if (skinCount >= 32) {
+      return SkinRoiRgbSample(
+        r: sumR / skinCount,
+        g: sumG / skinCount,
+        b: sumB / skinCount,
+        pixelCount: skinCount,
+        foreheadRect: forehead,
+        leftCheekRect: leftCheek,
+        rightCheekRect: rightCheek,
+      );
+    }
+
+    final denom = math.max(1, fallbackCount);
+    return SkinRoiRgbSample(
+      r: fallbackR / denom,
+      g: fallbackG / denom,
+      b: fallbackB / denom,
+      pixelCount: fallbackCount,
+      foreheadRect: forehead,
+      leftCheekRect: leftCheek,
+      rightCheekRect: rightCheek,
+    );
+  }
+
+  /// Muestrea un píxel RGB en coordenadas verticales rotadas `(dx, dy)` leyendo
+  /// directamente la posición inversa en los planos YUV420 o BGRA originales.
+  static (int, int, int) _sampleRotatedPlanesRgb({
+    required int dx,
+    required int dy,
+    required int rawWidth,
+    required int rawHeight,
+    required int rotationDeg,
+    required bool isBgra,
+    required List<Uint8List> planes,
+    required List<int> rowStrides,
+    required List<int> pixelStrides,
+  }) {
+    int srcX;
+    int srcY;
+    switch (rotationDeg) {
+      case 90:
+        srcX = dy;
+        srcY = rawHeight - 1 - dx;
+        break;
+      case 180:
+        srcX = rawWidth - 1 - dx;
+        srcY = rawHeight - 1 - dy;
+        break;
+      case 270:
+        srcX = rawWidth - 1 - dy;
+        srcY = dx;
+        break;
+      default:
+        srcX = dx;
+        srcY = dy;
+    }
+
+    if (srcX < 0) {
+      srcX = 0;
+    } else if (srcX >= rawWidth) {
+      srcX = rawWidth - 1;
+    }
+    if (srcY < 0) {
+      srcY = 0;
+    } else if (srcY >= rawHeight) {
+      srcY = rawHeight - 1;
+    }
+
+    if (isBgra || planes.length == 1) {
+      final bgra = planes[0];
+      final off = srcY * rowStrides[0] + srcX * 4;
+      if (off + 2 >= bgra.length) return (0, 0, 0);
+      return (bgra[off + 2], bgra[off + 1], bgra[off]);
+    }
+
+    final yBytes = planes[0];
+    final uBytes = planes[1];
+    final vBytes = planes.length >= 3 ? planes[2] : planes[1];
+    final yRowStride = rowStrides[0];
+    final uvRowStride = rowStrides.length > 1 ? rowStrides[1] : rawWidth;
+    final uvPixelStride = pixelStrides.length > 1 ? pixelStrides[1] : 1;
+
+    final yIndex = srcY * yRowStride + srcX;
+    final uvIndex = (srcY >> 1) * uvRowStride + (srcX >> 1) * uvPixelStride;
+    if (yIndex >= yBytes.length ||
+        uvIndex >= uBytes.length ||
+        uvIndex >= vBytes.length) {
+      return (0, 0, 0);
+    }
+
+    final yp = yBytes[yIndex];
+    final up = uBytes[uvIndex] - 128;
+    final vp = vBytes[uvIndex] - 128;
+
+    var r = yp + ((1436 * vp) >> 10);
+    var g = yp - ((352 * up + 731 * vp) >> 10);
+    var b = yp + ((1815 * up) >> 10);
+
+    if (r < 0) {
+      r = 0;
+    } else if (r > 255) {
+      r = 255;
+    }
+    if (g < 0) {
+      g = 0;
+    } else if (g > 255) {
+      g = 255;
+    }
+    if (b < 0) {
+      b = 0;
+    } else if (b > 255) {
+      b = 255;
+    }
+    return (r, g, b);
+  }
+
   static Rect _clampRect(Rect r, int w, int h) {
     final left = r.left.clamp(0.0, (w - 2).toDouble());
     final top = r.top.clamp(0.0, (h - 2).toDouble());
