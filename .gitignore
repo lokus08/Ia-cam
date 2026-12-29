@@ -1,49 +1,21 @@
-# Miscellaneous
-*.class
-*.log
-*.pyc
-*.swp
-.DS_Store
-.atom/
-.buildlog/
-.history
-.svn/
-migrate_working_dir/
-
-# IntelliJ related
-*.iml
-*.ipr
-*.iws
+# Gradle & Android Studio
+.gradle/
 .idea/
+*.iml
+local.properties
+build/
+app/build/
+app/.cxx/
+.externalNativeBuild/
 
-# Flutter/Dart/Pub related
-**/doc/api/
-**/ios/Flutter/.last_build_id
-.dart_tool/
-.flutter-plugins
-.flutter-plugins-dependencies
-.pub-cache/
-.pub/
-/build/
+# Binaries & Keystores
+*.apk
+*.aab
+*.jks
+*.keystore
 
-# Symbolication related
-app.*.symbols
+# Downloaded LiteRT weights (fetched reproducibly via scripts/download_models.py)
+app/src/main/assets/models/*.tflite
 
-# Obfuscation related
-app.*.map.json
-
-# Android Studio will place build artifacts here
-/android/app/debug
-/android/app/profile
-/android/app/release
-
-# Modelos descargables mediante `python3 scripts/download_models.py`
-# (Evita inflar el historial de Git; ejecutar el script antes de compilar el APK)
-assets/models/*.tflite
-assets/models/models_manifest.json
-assets/face_detection_tflite/models/*.tflite
-assets/stt/es/*.ort
-assets/stt/es/*.onnx
-assets/stt/es/tokens.txt
-assets/stt/es/LICENSE
-assets/stt/es/stt_manifest.json
+# Host C++ unit-test build dir
+build_host_tests/

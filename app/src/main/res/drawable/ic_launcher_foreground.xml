@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 3D Topographic Stockpile TIN Emblem (Solar Amber + Technical Cyan) -->
+    <path
+        android:fillColor="#FFB300"
+        android:fillAlpha="0.22"
+        android:strokeColor="#FFB300"
+        android:strokeWidth="3.0"
+        android:strokeLineJoin="round"
+        android:pathData="M24,72 L54,32 L84,72 Z" />
+    <!-- Topographic TIN facets -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="2.2"
+        android:strokeLineJoin="round"
+        android:pathData="M54,32 L45,72 M54,32 L67,72 M38,54 L70,54" />
+    <!-- Base polygon plane -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#00E676"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M20,76 L54,84 L88,76" />
+</vector>

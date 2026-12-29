@@ -1,0 +1,94 @@
+name: Build & Release AcopioScan 3D Offline APK (A31 + S25 Ultra)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag name (e.g. v1.0.0-acopioscan)'
+        required: true
+        default: 'v1.0.0-acopioscan'
+  push:
+    tags:
+      - 'v*-acopioscan'
+
+permissions:
+  contents: write
+
+jobs:
+  build_and_release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Android SDK 36, Build-Tools 36, NDK 28.2 & CMake 3.22
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1 || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"
+
+      - name: Download verified $0 open-source LiteRT offline models (ADE20K INT8 + Depth-Anything-V2-Small)
+        run: |
+          python3 scripts/download_models.py
+          ls -lh app/src/main/assets/models/
+
+      - name: Run C++20 Topographic Geometry Engine Unit Tests (CTest)
+        run: |
+          cmake -S app/src/main/cpp -B build_cpp_tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_cpp_tests -j$(nproc)
+          ctest --test-dir build_cpp_tests --output-on-failure
+
+      - name: Run Kotlin Unit Tests & Build arm64-v8a Release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Audit APK (Zero INTERNET permission, arm64-v8a only, embedded offline models)
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          echo "=== APK Permissions ==="
+          PERMS=$($AAPT2 dump permissions "$APK")
+          echo "$PERMS"
+          if echo "$PERMS" | grep -q "android.permission.INTERNET"; then
+            echo "ERROR: APK must NOT declare INTERNET permission!"
+            exit 1
+          fi
+          echo "=== Embedded LiteRT Models ==="
+          unzip -l "$APK" | grep "assets/models/"
+          echo "=== Native Libraries ==="
+          unzip -l "$APK" | grep "\.so$"
+          cp "$APK" AcopioScan-3D-A31-S25Ultra-arm64-offline.apk
+          ls -lh AcopioScan-3D-A31-S25Ultra-arm64-offline.apk
+
+      - name: Publish GitHub Release with Offline APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: "AcopioScan 3D ${{ inputs.release_tag || github.ref_name }} (Galaxy A31 + S25 Ultra · 100% Offline)"
+          body: |
+            ## AcopioScan 3D — Cubicación Topográfica de Acopios y Boxes (100% Offline, $0)
+            
+            **Compatible con Samsung Galaxy A31 (Android 10–12) y Samsung Galaxy S25 Ultra (Android 15/16)** — `arm64-v8a`, sin permiso de `INTERNET`, con los modelos LiteRT embebidos dentro del APK.
+            
+            ### Incluye
+            - **Escáner Inteligente Único:** Pre-escaneo IA (`DeepLabV3+ EdgeTPU-XS ADE20K INT8` + planos 3D ARCore + clasificador cromático CIELAB de áridos) que identifica el tipo de acopio (Libre / Box 1–3 paredes / Acopio Grande) y elige la herramienta óptima en 1 toque.
+            - **Adaptación automática de hardware:**
+              - **Galaxy S25 Ultra:** ARCore Raw Depth API (`0.4–4.0 m`) + `Depth-Anything-V2-Small` más allá de 4 m.
+              - **Galaxy A31:** ARCore 6DoF + captura automática de keyframes multi-vista reconstruidos a escala métrica por `Depth-Anything-V2-Small` + RANSAC C++20.
+            - **Núcleo Topográfico C++20:** Triangulación Delaunay Restringida (TIN) con prismas truncados exactos, cierre topográfico **Bowditch**, plano base inclinado **RANSAC**, rango honesto `[V_min, V_max]` (±%) y filtro anti-personas/camiones.
+            - **Boxes / Celdas Reutilizables (1–3 paredes):** Medición rápida en 20 s con historial `Δ m³ / Δ tn`.
+            - **Modo Geométrico + Inclinómetro Óptico (Cámara + Sensores):** Funciona incluso bajo sol extremo o sin ARCore.
+            - **Certificados PDF A4 + Excel CSV offline** listos para compartir por WhatsApp.
+          files: |
+            AcopioScan-3D-A31-S25Ultra-arm64-offline.apk

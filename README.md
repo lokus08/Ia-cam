@@ -1,45 +1,36 @@
-# IA-Cam — Biometría Facial Anti-Spoofing + Estrés / rPPG & STT Español (100% Offline, \$0)
+# AcopioScan 3D — Cubicación Topográfica de Acopios y Boxes (100% Offline, $0)
 
-MVP en **Flutter** (Android optimizado para **Samsung Galaxy S25 Ultra `arm64-v8a`** + soporte iOS) ejecutado **100% on-device sin conexión a internet ni costos cloud (\$0)**.
+Aplicación Android nativa (**Kotlin + Jetpack Compose + C++20 NDK + OpenGL ES + ARCore + LiteRT 2.5**) para medir volumen (`m³`) y peso (`tn`) de acopios libres de áridos y materiales confinados en boxes/celdas (1, 2 o 3 paredes), diseñada específicamente para **Samsung Galaxy A31** (`minSdk 29`, Android 10–12) y **Samsung Galaxy S25 Ultra** (`compileSdk 36`, Android 15/16).
 
-> **AVISO ÉTICO:** El módulo de indicadores de estrés, carga cognitiva, rPPG y prosodia vocal es estrictamente **experimental y orientativo**. Nunca constituye un detector de mentiras, veredicto forense ni diagnóstico médico.
+## Garantías Técnicas
+- **Costo $0 y 100% Offline:** El APK final declara explícitamente `tools:node="remove"` sobre `android.permission.INTERNET` y `ACCESS_NETWORK_STATE`. Todos los modelos de IA y motores topográficos viven dentro del dispositivo.
+- **Arquitectura Adaptativa A31 / S25 Ultra (`arm64-v8a`):**
+  - **Samsung Galaxy S25 Ultra:** ARCore 6DoF + **Raw Depth API** (`0.4–4.0 m`, confianza `>= 180/255`) + `Depth-Anything-V2-Small` más allá de 4 m.
+  - **Samsung Galaxy A31:** ARCore 6DoF + captura automática de keyframes multi-vista cada `0.85 m` reconstruidos a escala métrica por **`Depth-Anything-V2-Small` + RANSAC C++20**.
+  - **Fallback Universal (sol extremo / sin ARCore):** Modo **Geométrico + Inclinómetro Óptico** (Cámara + sensores) y **Boxes / Celdas 1–3 Paredes**.
 
-## Capacidades Implementadas
-1. **100% Offline Puro y Verificable por SO:** Sin SDKs pagos, sin Firebase, sin API keys ni `<uses-permission android:name="android.permission.INTERNET"/>` en builds `release` (`android/app/src/release/AndroidManifest.xml` lo elimina explícitamente mediante Manifest Merger).
-2. **Pipeline de Cámara de Baja Latencia (Galaxy S25 Ultra):**
-   - Selector rápido **Frontal (12 MP)** / **Trasera (zoom óptico 1× / 2× / 3×)** + bloqueo **AE/AF Lock** para estabilizar la señal rPPG en Camera2/CameraX de Samsung.
-   - Procesamiento de frames en `VisionWorkerIsolate` persistente con política *drop-frame* para mantener fluida la pantalla AMOLED 120 Hz.
-3. **MediaPipe 468 3D Face Mesh + 76 Iris + 52 Blendshapes (Bundled):**
-   - Ejecutado localmente con `face_detection_tflite` + `flutter_litert` (GPU Adreno 830 FP32 con fallback CPU XNNPACK).
-4. **Módulo 1 — Anti-Spoofing Híbrido + Identificación Facial 1:N Offline:**
-   - **MiniFASNetV2** (`[1, 3, 80, 80]` NCHW BGR 0–255, recorte 2.7× Minivision) con suavizado temporal + penalización de reflejos especulares OLED + desafío activo opcional (parpadeo / giro de cabeza) + **Quality Gate** (blur Laplaciano, luminancia, pose).
-   - **MobileFaceNet** (`112×112` alineación afín de 5 puntos ArcFace → embedding L2 `192D`, soporte dinámico `512D`) con GPU Adreno FP32 + `GpuCompilationCache` + `verifyCompiledModel`.
-   - Registro multi-muestra (centroide de 3 capturas) guardado en **SQLite local cifrado con AES-256-GCM** y clave maestra en **Android Keystore / iOS Keychain**. Similitud coseno con umbral configurable (por defecto `0.65`).
-5. **Módulo 2 — Indicadores Experimentales de Estrés, Carga Cognitiva, rPPG POS y Voz/STT Español:**
-   - **EAR geométrico + parpadeos/min**, **micro-tensión labial/entrecejo**, **desvíos reales de iris y cabeza**.
-   - **rPPG POS (RGB en frente + ambas mejillas)** en ventana deslizante de **10 segundos** con *Head-Motion Gate* e índice de calidad **SQI/SNR**.
-   - **Calibración personal de línea base (12 s)** + **DSP vocal local (PCM 16 kHz: dBFS, F0 YIN, pausas, latencia)** + **STT español offline (`sherpa_onnx` + Moonshine Base ES cuantizado)** para velocidad de habla (ppm) y vacilaciones.
-   - **Marcadores de preguntas/eventos** sobre gráficos en vivo (`fl_chart`) y **exportación local JSON + CSV**.
+## Módulos Principales
+1. **Escáner Inteligente Único (`SmartScannerScreen`):** Pre-escaneo IA de 3 s fusionando `DeepLabV3+ EdgeTPU-XS ADE20K` (32 clases INT8) + planos verticales ARCore + clasificador cromático CIELAB/Laplaciano de áridos para detectar el tipo de acopio y seleccionar la herramienta óptima en 1 toque. Incluye disparo físico con **Volumen + / -** (apto guantes) y **Modo Sol Directo**.
+2. **Núcleo Topográfico C++20 (`app/src/main/cpp/geometry/`):**
+   - Triangulación Delaunay Restringida (**CDT / TIN**) con prismas triangulares truncados exactos.
+   - **Cierre topográfico Bowditch** para corregir deriva al rodear pilas grandes.
+   - **Plano base inclinado RANSAC + OLS** para terrenos en pendiente.
+   - Fusión multi-vista ponderada $1/d^2$ + filtro de outliers **SOR** + tope por ángulo de reposo y rango honesto `[V_min, V_max]` (`±%`).
+   - Enmascaramiento automático ADE20K que excluye operarios, camiones y cielo de la nube 3D.
+3. **Boxes y Celdas Reutilizables (`BunkerCellsScreen`):** Plantillas guardadas (1, 2 o 3 paredes) con medición rápida en 20 s y seguimiento histórico automático `Δ m³ / Δ tn`.
+4. **Revisión 3D Interactiva + Exportación Offline (`ResultReviewScreen`, `ReportExporter`):** Malla 3D TIN rotable, mapa topográfico de elevaciones, perfil transversal, ajuste de humedad/esponjamiento, **Certificado PDF A4** y **CSV Excel (LATAM `;`)** listos para compartir por WhatsApp.
+5. **Calibración "Modo Referencia Patrón":** Permite ajustar el factor métrico lineal del equipo contra un volumen conocido (ej. caja de camión o contenedor).
 
-## Inicio Rápido
-
-### 1. Descargar todos los modelos 100% offline (\$0)
+## Compilación Local
 ```bash
+# 1. Descargar modelos open-source Apache-2.0 (.tflite)
 python3 scripts/download_models.py
-```
 
-### 2. Analizar y ejecutar pruebas unitarias
-```bash
-flutter pub get
-flutter analyze
-flutter test
-```
+# 2. Correr tests unitarios del núcleo geométrico C++20
+cmake -S app/src/main/cpp -B build_cpp_tests -DBUILD_HOST_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build_cpp_tests -j$(nproc)
+ctest --test-dir build_cpp_tests --output-on-failure
 
-### 3. Compilar APK optimizado para Samsung Galaxy S25 Ultra (`arm64-v8a` + R8 + auditoría sin INTERNET)
-```bash
-./scripts/build_s25_ultra_apk.sh
-```
-Instalar por USB en el Galaxy S25 Ultra:
-```bash
-adb install -r build/app/outputs/flutter-apk/app-release.apk
+# 3. Correr tests Kotlin y compilar APK arm64-v8a release
+./gradlew testDebugUnitTest assembleRelease
 ```
